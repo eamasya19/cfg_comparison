@@ -1,53 +1,45 @@
-"""
-Context-Free Grammar Comparison Framework
-==========================================
+"""Coverage-driven comparison of puzzle BNFs.
 
-Based on: "Comparison of Context-free Grammars Based on Parsing Generated Test Data"
-by Fischer, Lämmel, Zaytsev.
+The implementation follows the test-generation methodology of Fischer,
+Lämmel, and Zaytsev, with one deliberate evaluation policy:
 
-Implements:
-  1. Systematic test data generation with 5 coverage criteria
-     (TC, NC, PC, BC, CDBC).
-  2. Asymmetric and symmetric grammar comparison.
-  3. Nonterminal matching algorithm with acceptance matrix and
-     classification rules.
+* Context-dependent branch coverage (CDBC) is the primary systematic test set.
+* TC, NC, PC, and BC are retained only as diagnostic breakdowns.
+* No scalar "equivalence score" is produced.  A rejected generated test is
+  evidence of nonequivalence; no rejection means only that no counterexample
+  was found by the configured test-generation procedure.
+* A separate parse-tree comparison measures whether grammars that accept the
+  same normalized strings assign similar constituent structure.
 
-Usage
------
-    from cfg_comparison import compare_grammars
-
-    result = compare_grammars(ref_bnf_string, cand_bnf_string)
+The project assumes that puzzle BNFs do not contain left recursion.  This is
+validated by :mod:`verifier` before parsing.
 """
 
 from __future__ import annotations
 
-import math
 import os
 import sys
-from collections import defaultdict, deque
-from dataclasses import dataclass, field
-from typing import (
-    Any,
-    Callable,
-    Dict,
-    FrozenSet,
-    List,
-    Optional,
-    Set,
-    Tuple,
-)
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
-# ---------------------------------------------------------------------------
-# Make sure verifier.py (same directory) is importable
-# ---------------------------------------------------------------------------
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from verifier import parse_bnf, in_language, norm  # noqa: E402
+from verifier import (  # noqa: E402
+    BNFError,
+    ParseTree,
+    in_language,
+    norm,
+    parse_bnf,
+    parse_trees,
+    validate_no_left_recursion,
+)
 
 __all__ = [
     "Grammar",
     "compare_grammars",
     "asymmetric_compare",
     "symmetric_compare",
+    "compare_parse_trees",
     "match_nonterminals",
     "generate_tc",
     "generate_nc",
@@ -55,442 +47,471 @@ __all__ = [
     "generate_bc",
     "generate_cdbc",
     "generate_all_criteria",
+    "shortest_completion",
 ]
 
+PRIMARY_CRITERION = "CDBC"
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Grammar wrapper with pre-computed metadata
-# ═══════════════════════════════════════════════════════════════════════════
+
+# ---------------------------------------------------------------------------
+# Grammar wrapper and validation
+# ---------------------------------------------------------------------------
 
 
 class Grammar:
-    """Parsed BNF grammar with pre-computed metadata for generation.
-
-    Attributes
-    ----------
-    rules : dict[str, list[list[str]]]
-        Nonterminal → list of productions.  Each production is a list of
-        symbols (strings).  A symbol is a *nonterminal* iff it appears as a
-        key in ``rules``; otherwise it is a terminal.
-    start : str
-        Default start symbol (usually ``'sentence'``).
-    nonterminals : set[str]
-        Set of all nonterminal names.
-    """
+    """Parsed, validated BNF grammar with generation metadata."""
 
     def __init__(self, bnf_text: str, start: str = "sentence") -> None:
-        self.raw: str = bnf_text
-        self.rules: Dict[str, List[List[str]]] = parse_bnf(bnf_text)
-        self.start: str = start
-        self.nonterminals: Set[str] = set(self.rules.keys())
+        self.raw = bnf_text
+        self.rules: Dict[str, List[List[str]]] = parse_bnf(bnf_text, strict=True)
+        self.start = start
+        self.nonterminals: Set[str] = set(self.rules)
+        if start not in self.rules:
+            raise BNFError(f"Unknown start symbol: <{start}>")
+        validate_no_left_recursion(self.rules)
 
-        # Pre-compute
-        self._min_costs: Dict[str, float] = self._compute_min_costs()
-        self._reachable: Dict[str, Set[str]] = self._compute_reachability()
+        self._min_costs = self._compute_min_costs()
+        if self._min_costs[start] == float("inf"):
+            raise BNFError(
+                f"Start symbol <{start}> cannot derive a finite terminal string"
+            )
+        self._reachable = self._compute_reachability()
         self._completion_cache: Dict[
             Tuple[str, FrozenSet[str]], Optional[List[str]]
         ] = {}
 
-    # ------------------------------------------------------------------
-    # Pre-computation helpers
-    # ------------------------------------------------------------------
-
     def _compute_min_costs(self) -> Dict[str, float]:
-        """Fixed-point computation of minimum terminal-token count per NT.
-
-        Analogous to ``mindepth/3`` from the paper but measures cost in
-        terminal tokens (empty-string terminals cost 0).
-        """
-        costs: Dict[str, float] = {nt: float("inf") for nt in self.nonterminals}
+        """Minimum number of normalized terminal units generated by each NT."""
+        costs = {nt: float("inf") for nt in self.nonterminals}
         changed = True
         while changed:
             changed = False
-            for nt, prods in self.rules.items():
-                for prod in prods:
+            for nt, productions in self.rules.items():
+                for production in productions:
                     cost = 0.0
                     feasible = True
-                    for sym in prod:
-                        if sym in self.nonterminals:
-                            if costs[sym] == float("inf"):
+                    for symbol in production:
+                        if symbol in self.nonterminals:
+                            if costs[symbol] == float("inf"):
                                 feasible = False
                                 break
-                            cost += costs[sym]
+                            cost += costs[symbol]
                         else:
-                            cost += 1.0 if sym else 0.0
+                            cost += 1.0 if symbol else 0.0
                     if feasible and cost < costs[nt]:
                         costs[nt] = cost
                         changed = True
         return costs
 
     def _compute_reachability(self) -> Dict[str, Set[str]]:
-        """Transitive closure of the nonterminal-reference graph."""
-        reach: Dict[str, Set[str]] = {nt: set() for nt in self.nonterminals}
-        for nt, prods in self.rules.items():
-            for prod in prods:
-                for sym in prod:
-                    if sym in self.nonterminals:
-                        reach[nt].add(sym)
-        # Floyd–Warshall style closure
+        reach = {nt: set() for nt in self.nonterminals}
+        for nt, productions in self.rules.items():
+            for production in productions:
+                reach[nt].update(
+                    symbol for symbol in production if symbol in self.nonterminals
+                )
         changed = True
         while changed:
             changed = False
             for nt in self.nonterminals:
-                before = len(reach[nt])
-                new_reach = set(reach[nt])
-                for child in list(reach[nt]):
-                    new_reach |= reach.get(child, set())
-                if len(new_reach) > before:
-                    reach[nt] = new_reach
+                expanded = set(reach[nt])
+                for child in tuple(reach[nt]):
+                    expanded.update(reach.get(child, set()))
+                if expanded != reach[nt]:
+                    reach[nt] = expanded
                     changed = True
         return reach
 
-    # ------------------------------------------------------------------
-    # Public helpers
-    # ------------------------------------------------------------------
-
-    def is_nonterminal(self, sym: str) -> bool:
-        return sym in self.nonterminals
+    def is_nonterminal(self, symbol: str) -> bool:
+        return symbol in self.nonterminals
 
     def reachable_from(self, nt: str) -> Set[str]:
-        """Nonterminals transitively reachable from *nt* (not including *nt*)."""
-        return self._reachable.get(nt, set())
+        return set(self._reachable.get(nt, set()))
 
-    def min_cost(self, sym: str) -> float:
-        """Minimum terminal-token count for *sym*."""
-        if sym in self.nonterminals:
-            return self._min_costs.get(sym, float("inf"))
-        return 1.0 if sym else 0.0
+    def min_cost(self, symbol: str) -> float:
+        if symbol in self.nonterminals:
+            return self._min_costs.get(symbol, float("inf"))
+        return 1.0 if symbol else 0.0
 
-    def production_cost(self, prod: List[str]) -> float:
+    def production_cost(self, production: List[str]) -> float:
         total = 0.0
-        for sym in prod:
-            c = self.min_cost(sym)
-            if c == float("inf"):
-                return float("inf")
-            total += c
+        for symbol in production:
+            cost = self.min_cost(symbol)
+            if cost == float("inf"):
+                return cost
+            total += cost
         return total
 
+    def reachable_nonterminals(self, root: str) -> Set[str]:
+        if root not in self.nonterminals:
+            raise BNFError(f"Unknown root nonterminal: <{root}>")
+        return (self.reachable_from(root) | {root}) & self.nonterminals
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Generation primitives  (§3.3 of the paper)
-# ═══════════════════════════════════════════════════════════════════════════
+
+# ---------------------------------------------------------------------------
+# Generation primitives
+# ---------------------------------------------------------------------------
 
 
 def shortest_completion(
-    g: Grammar,
+    grammar: Grammar,
     symbol: str,
     visited: FrozenSet[str] = frozenset(),
 ) -> Optional[List[str]]:
-    """Shortest terminal string derivable from *symbol* (``complete/3``).
-
-    Uses a *visited* set to break cycles in recursive grammars.
-    Returns ``None`` when no finite completion exists.
-    """
-    if not g.is_nonterminal(symbol):
+    """Return a shortest finite terminal completion of ``symbol``."""
+    if not grammar.is_nonterminal(symbol):
         return [symbol] if symbol else []
-
     if symbol in visited:
         return None
 
     cache_key = (symbol, visited)
-    if cache_key in g._completion_cache:
-        return g._completion_cache[cache_key]
+    if cache_key in grammar._completion_cache:
+        cached = grammar._completion_cache[cache_key]
+        return list(cached) if cached is not None else None
 
-    visited_new = visited | {symbol}
+    new_visited = visited | {symbol}
+    best: Optional[List[str]] = None
+    best_key: tuple[float, int, tuple[str, ...]] | None = None
 
-    best_result: Optional[List[str]] = None
-    best_cost = float("inf")
-
-    # Sort productions: cheapest first, tie-break by fewer nonterminals
-    sorted_prods = sorted(
-        g.rules[symbol],
-        key=lambda p: (
-            g.production_cost(p),
-            sum(1 for s in p if g.is_nonterminal(s)),
-        ),
+    indexed_productions = list(enumerate(grammar.rules[symbol]))
+    indexed_productions.sort(
+        key=lambda item: (
+            grammar.production_cost(item[1]),
+            sum(1 for s in item[1] if grammar.is_nonterminal(s)),
+            item[0],
+        )
     )
 
-    for prod in sorted_prods:
-        est_cost = g.production_cost(prod)
-        if est_cost >= best_cost:
-            continue
-
-        result: List[str] = []
+    for _, production in indexed_productions:
+        result: list[str] = []
         feasible = True
-        for sym in prod:
-            comp = shortest_completion(g, sym, visited_new)
-            if comp is None:
+        for rhs_symbol in production:
+            completion = shortest_completion(grammar, rhs_symbol, new_visited)
+            if completion is None:
                 feasible = False
                 break
-            result.extend(comp)
+            result.extend(completion)
+        if not feasible:
+            continue
+        key = (sum(1 for token in result if token), len(result), tuple(result))
+        if best_key is None or key < best_key:
+            best = result
+            best_key = key
 
-        if feasible:
-            actual = sum(1 for t in result if t)
-            if actual < best_cost:
-                best_cost = actual
-                best_result = list(result)
-
-    g._completion_cache[cache_key] = best_result
-    return best_result
+    grammar._completion_cache[cache_key] = list(best) if best is not None else None
+    return list(best) if best is not None else None
 
 
 def _complete_production(
-    g: Grammar,
-    prod: List[str],
-    visited: FrozenSet[str] = frozenset(),
+    grammar: Grammar,
+    production: List[str],
 ) -> Optional[List[str]]:
-    """Complete every symbol in *prod* via shortest completion."""
-    result: List[str] = []
-    for sym in prod:
-        comp = shortest_completion(g, sym, visited)
-        if comp is None:
+    result: list[str] = []
+    for symbol in production:
+        completion = shortest_completion(grammar, symbol)
+        if completion is None:
             return None
-        result.extend(comp)
+        result.extend(completion)
     return result
 
 
 def _route_to(
-    g: Grammar,
+    grammar: Grammar,
     root: str,
     target: str,
     fill_fn: Callable[[], Optional[List[str]]],
     route_visited: FrozenSet[str] = frozenset(),
 ) -> Optional[List[str]]:
-    """Generate shortest string from *root* routed through *target*.
-
-    At *target* the callable *fill_fn* produces the content.
-    Non-path symbols use ``shortest_completion`` with a fresh visited set.
-    Implements ``hole/5`` from the paper.
-    """
+    """Complete ``root`` while forcing one route through ``target``."""
     if root == target:
         return fill_fn()
-
-    if not g.is_nonterminal(root):
-        return None
-    if root in route_visited:
+    if not grammar.is_nonterminal(root) or root in route_visited:
         return None
 
-    route_visited_new = route_visited | {root}
-
-    # Collect feasible (cost, prod_idx, position) candidates
-    candidates: List[Tuple[float, int, int]] = []
-    for pi, prod in enumerate(g.rules[root]):
-        for pos, sym in enumerate(prod):
-            if not g.is_nonterminal(sym):
+    new_visited = route_visited | {root}
+    candidates: list[tuple[float, int, int]] = []
+    for production_index, production in enumerate(grammar.rules[root]):
+        for position, symbol in enumerate(production):
+            if not grammar.is_nonterminal(symbol):
                 continue
-            can_reach = sym == target or target in g.reachable_from(sym)
-            if not can_reach:
+            if symbol != target and target not in grammar.reachable_from(symbol):
                 continue
-            cost = 0.0
+            sibling_cost = 0.0
             feasible = True
-            for j, s in enumerate(prod):
-                if j == pos:
+            for i, sibling in enumerate(production):
+                if i == position:
                     continue
-                c = g.min_cost(s)
-                if c == float("inf"):
+                cost = grammar.min_cost(sibling)
+                if cost == float("inf"):
                     feasible = False
                     break
-                cost += c
+                sibling_cost += cost
             if feasible:
-                candidates.append((cost, pi, pos))
+                # min_cost(symbol) is a useful deterministic estimate of the
+                # remaining path cost, even though the forced target may not be
+                # on the symbol's globally shortest derivation.
+                candidates.append(
+                    (sibling_cost + grammar.min_cost(symbol), production_index, position)
+                )
 
-    candidates.sort()
-
-    for _cost, pi, pos in candidates:
-        prod = g.rules[root][pi]
-        result: List[str] = []
-        ok = True
-        for j, sym in enumerate(prod):
-            if j == pos:
-                comp = _route_to(g, sym, target, fill_fn, route_visited_new)
+    for _, production_index, position in sorted(candidates):
+        production = grammar.rules[root][production_index]
+        result: list[str] = []
+        valid = True
+        for i, symbol in enumerate(production):
+            if i == position:
+                completion = _route_to(
+                    grammar, symbol, target, fill_fn, new_visited
+                )
             else:
-                comp = shortest_completion(g, sym)  # fresh visited
-            if comp is None:
-                ok = False
+                completion = shortest_completion(grammar, symbol)
+            if completion is None:
+                valid = False
                 break
-            result.extend(comp)
-        if ok:
+            result.extend(completion)
+        if valid:
             return result
-
     return None
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Coverage-criterion test-data generators  (§3.4 of the paper)
-# ═══════════════════════════════════════════════════════════════════════════
-
-
 def _to_sentence(terminals: List[str]) -> str:
-    """Join terminal tokens into a single string."""
-    return "".join(terminals)
+    return norm("".join(terminals))
 
 
-def generate_tc(g: Grammar, root: str) -> List[str]:
-    """**Trivial Coverage (TC)**: one shortest sentence from *root*."""
-    comp = shortest_completion(g, root)
-    return [_to_sentence(comp)] if comp is not None else []
+# ---------------------------------------------------------------------------
+# Coverage criteria
+# ---------------------------------------------------------------------------
 
 
-def generate_nc(g: Grammar, root: str) -> List[str]:
-    """**Nonterminal Coverage (NC)**: one sentence per reachable NT."""
-    sentences: Set[str] = set()
-    reachable = (g.reachable_from(root) | {root}) & g.nonterminals
-
-    for nt in sorted(reachable):
-
-        def _fill(_nt: str = nt) -> Optional[List[str]]:
-            return shortest_completion(g, _nt)
-
-        comp = _route_to(g, root, nt, _fill)
-        if comp is not None:
-            sentences.add(_to_sentence(comp))
-
-    return sorted(sentences)
+def generate_tc(grammar: Grammar, root: str) -> List[str]:
+    completion = shortest_completion(grammar, root)
+    return [_to_sentence(completion)] if completion is not None else []
 
 
-def generate_pc(g: Grammar, root: str) -> List[str]:
-    """**Production Coverage (PC)**: one sentence per reachable production."""
-    sentences: Set[str] = set()
-    reachable = (g.reachable_from(root) | {root}) & g.nonterminals
-
-    for nt in sorted(reachable):
-        for prod in g.rules[nt]:
-
-            def _fill(_p: List[str] = prod) -> Optional[List[str]]:
-                return _complete_production(g, _p)
-
-            comp = _route_to(g, root, nt, _fill)
-            if comp is not None:
-                sentences.add(_to_sentence(comp))
-
-    return sorted(sentences)
+def generate_nc(grammar: Grammar, root: str) -> List[str]:
+    sentences: set[str] = set()
+    for nt in sorted(grammar.reachable_nonterminals(root)):
+        completion = _route_to(
+            grammar,
+            root,
+            nt,
+            lambda target=nt: shortest_completion(grammar, target),
+        )
+        if completion is not None:
+            sentences.add(_to_sentence(completion))
+    return sorted(sentences, key=lambda text: (len(text), text))
 
 
-def generate_bc(g: Grammar, root: str) -> List[str]:
-    """**Branch Coverage (BC)**: equivalent to PC in pure BNF."""
-    return generate_pc(g, root)
+def generate_pc(grammar: Grammar, root: str) -> List[str]:
+    sentences: set[str] = set()
+    for nt in sorted(grammar.reachable_nonterminals(root)):
+        for production in grammar.rules[nt]:
+            completion = _route_to(
+                grammar,
+                root,
+                nt,
+                lambda target_production=production: _complete_production(
+                    grammar, target_production
+                ),
+            )
+            if completion is not None:
+                sentences.add(_to_sentence(completion))
+    return sorted(sentences, key=lambda text: (len(text), text))
 
 
-def generate_cdbc(g: Grammar, root: str) -> List[str]:
-    """**Context-Dependent Branch Coverage (CDBC = BC ∪ UC)**.
+def generate_bc(grammar: Grammar, root: str) -> List[str]:
+    """Branch coverage; equivalent to PC for this pure-BNF representation."""
+    return generate_pc(grammar, root)
 
-    Exercises every branch (BC) *and* every production of every RHS
-    nonterminal occurrence (Unfolding Coverage).  This is the most
-    thorough criterion and usually subsumes TC, NC, PC, BC.
+
+def generate_cdbc(grammar: Grammar, root: str) -> List[str]:
+    """Generate context-dependent branch coverage witnesses.
+
+    CDBC combines plain-BNF branch coverage with occurrence-sensitive
+    unfolding coverage.  Each RHS nonterminal occurrence is varied through
+    every production of that child nonterminal while unrelated symbols use
+    shortest completions.
     """
-    sentences: Set[str] = set()
-    reachable = (g.reachable_from(root) | {root}) & g.nonterminals
+    sentences: set[str] = set()
+    for nt in sorted(grammar.reachable_nonterminals(root)):
+        for production in grammar.rules[nt]:
+            # Branch/production witness.
+            completion = _route_to(
+                grammar,
+                root,
+                nt,
+                lambda target_production=production: _complete_production(
+                    grammar, target_production
+                ),
+            )
+            if completion is not None:
+                sentences.add(_to_sentence(completion))
 
-    for nt in sorted(reachable):
-        for prod in g.rules[nt]:
-
-            # --- BC: exercise the production as a whole -----------------
-            def _fill_bc(_p: List[str] = prod) -> Optional[List[str]]:
-                return _complete_production(g, _p)
-
-            comp = _route_to(g, root, nt, _fill_bc)
-            if comp is not None:
-                sentences.add(_to_sentence(comp))
-
-            # --- UC: vary each RHS nonterminal occurrence ---------------
-            for pos, sym in enumerate(prod):
-                if not g.is_nonterminal(sym):
+            # Unfold each specific RHS nonterminal occurrence.
+            for position, child in enumerate(production):
+                if not grammar.is_nonterminal(child):
                     continue
+                for child_production in grammar.rules[child]:
 
-                for sub_prod in g.rules[sym]:
-
-                    def _fill_uc(
-                        _prod: List[str] = prod,
-                        _pos: int = pos,
-                        _sub: List[str] = sub_prod,
+                    def fill_occurrence(
+                        parent_production: List[str] = production,
+                        occurrence_position: int = position,
+                        selected_child_production: List[str] = child_production,
                     ) -> Optional[List[str]]:
-                        result: List[str] = []
-                        for j, s in enumerate(_prod):
-                            if j == _pos:
-                                c = _complete_production(g, _sub)
+                        result: list[str] = []
+                        for i, symbol in enumerate(parent_production):
+                            if i == occurrence_position:
+                                part = _complete_production(
+                                    grammar, selected_child_production
+                                )
                             else:
-                                c = shortest_completion(g, s)
-                            if c is None:
+                                part = shortest_completion(grammar, symbol)
+                            if part is None:
                                 return None
-                            result.extend(c)
+                            result.extend(part)
                         return result
 
-                    comp = _route_to(g, root, nt, _fill_uc)
-                    if comp is not None:
-                        sentences.add(_to_sentence(comp))
+                    completion = _route_to(
+                        grammar, root, nt, fill_occurrence
+                    )
+                    if completion is not None:
+                        sentences.add(_to_sentence(completion))
 
-    return sorted(sentences)
+    return sorted(sentences, key=lambda text: (len(text), text))
 
 
-def generate_all_criteria(g: Grammar, root: str) -> Dict[str, List[str]]:
-    """Generate test data for all five coverage criteria."""
+def generate_all_criteria(grammar: Grammar, root: str) -> Dict[str, List[str]]:
     return {
-        "TC": generate_tc(g, root),
-        "NC": generate_nc(g, root),
-        "PC": generate_pc(g, root),
-        "BC": generate_bc(g, root),
-        "CDBC": generate_cdbc(g, root),
+        "TC": generate_tc(grammar, root),
+        "NC": generate_nc(grammar, root),
+        "PC": generate_pc(grammar, root),
+        "BC": generate_bc(grammar, root),
+        "CDBC": generate_cdbc(grammar, root),
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Grammar comparison  (§2 of the paper)
-# ═══════════════════════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
+# Language comparison
+# ---------------------------------------------------------------------------
 
 
-def _acceptance_rate(
-    sentences: List[str],
-    grammar: Dict[str, List[List[str]]],
-    start: str,
-) -> Tuple[float, List[str], List[str]]:
-    """Return (rate, accepted, rejected)."""
-    if not sentences:
-        return 1.0, [], []
-    accepted, rejected = [], []
-    for s in sentences:
-        (accepted if in_language(s, grammar, start) else rejected).append(s)
-    return len(accepted) / len(sentences), accepted, rejected
+@dataclass
+class _CriterionResult:
+    rate: float
+    generated_count: int
+    self_accepted_count: int
+    target_accepted_count: int
+    source_self_rejections: List[str]
+    target_rejections: List[str]
 
 
 @dataclass
 class _DirectionResult:
-    criterion_rates: Dict[str, float]
-    overall_rate: float
-    total_tests: int
-    total_accepted: int
+    primary_criterion: str
+    primary_rate: float
+    primary_total_tests: int
+    primary_total_accepted: int
+    criterion_results: Dict[str, _CriterionResult]
     rejected_examples: List[str]
+    source_self_rejections: List[str]
+
+
+def _evaluate_criterion(
+    sentences: List[str],
+    source: Grammar,
+    target: Grammar,
+    source_root: str,
+    target_root: str,
+) -> _CriterionResult:
+    self_accepted: list[str] = []
+    self_rejected: list[str] = []
+    for sentence in sentences:
+        if in_language(sentence, source.rules, source_root):
+            self_accepted.append(sentence)
+        else:
+            self_rejected.append(sentence)
+
+    target_accepted: list[str] = []
+    target_rejected: list[str] = []
+    for sentence in self_accepted:
+        if in_language(sentence, target.rules, target_root):
+            target_accepted.append(sentence)
+        else:
+            target_rejected.append(sentence)
+
+    rate = (
+        len(target_accepted) / len(self_accepted)
+        if self_accepted
+        else 0.0
+    )
+    sort_key = lambda text: (len(norm(text)), norm(text), text)
+    return _CriterionResult(
+        rate=rate,
+        generated_count=len(sentences),
+        self_accepted_count=len(self_accepted),
+        target_accepted_count=len(target_accepted),
+        source_self_rejections=sorted(set(self_rejected), key=sort_key),
+        target_rejections=sorted(set(target_rejected), key=sort_key),
+    )
 
 
 def _compare_direction(
-    source_g: Grammar,
-    target_g: Grammar,
+    source: Grammar,
+    target: Grammar,
     source_root: str,
     target_root: str,
 ) -> _DirectionResult:
-    """Generate from *source*, parse with *target*."""
-    test_data = generate_all_criteria(source_g, source_root)
-    criterion_rates: Dict[str, float] = {}
-    all_rejected: Set[str] = set()
-    total_tests = 0
-    total_accepted = 0
-
-    for criterion, sentences in test_data.items():
-        rate, accepted, rejected = _acceptance_rate(
-            sentences, target_g.rules, target_root
+    generated = generate_all_criteria(source, source_root)
+    results = {
+        criterion: _evaluate_criterion(
+            sentences, source, target, source_root, target_root
         )
-        criterion_rates[criterion] = rate
-        all_rejected.update(rejected)
-        total_tests += len(sentences)
-        total_accepted += len(accepted)
-
-    overall = total_accepted / total_tests if total_tests else 1.0
+        for criterion, sentences in generated.items()
+    }
+    primary = results[PRIMARY_CRITERION]
+    all_self_rejections = {
+        sentence
+        for result in results.values()
+        for sentence in result.source_self_rejections
+    }
     return _DirectionResult(
-        criterion_rates=criterion_rates,
-        overall_rate=overall,
-        total_tests=total_tests,
-        total_accepted=total_accepted,
-        rejected_examples=sorted(all_rejected)[:50],
+        primary_criterion=PRIMARY_CRITERION,
+        primary_rate=primary.rate,
+        primary_total_tests=primary.self_accepted_count,
+        primary_total_accepted=primary.target_accepted_count,
+        criterion_results=results,
+        rejected_examples=list(primary.target_rejections),
+        source_self_rejections=sorted(
+            all_self_rejections,
+            key=lambda text: (len(norm(text)), norm(text), text),
+        ),
     )
+
+
+def _serialize_direction(result: _DirectionResult) -> Dict[str, Any]:
+    return {
+        "primary_criterion": result.primary_criterion,
+        "primary_rate": result.primary_rate,
+        "primary_total_tests": result.primary_total_tests,
+        "primary_total_accepted": result.primary_total_accepted,
+        "rejected_examples": result.rejected_examples,
+        "source_self_rejections": result.source_self_rejections,
+        "criterion_rates": {
+            criterion: details.rate
+            for criterion, details in result.criterion_results.items()
+        },
+        "criterion_details": {
+            criterion: {
+                "rate": details.rate,
+                "generated_count": details.generated_count,
+                "self_accepted_count": details.self_accepted_count,
+                "target_accepted_count": details.target_accepted_count,
+                "source_self_rejections": details.source_self_rejections,
+                "target_rejections": details.target_rejections,
+            }
+            for criterion, details in result.criterion_results.items()
+        },
+    }
 
 
 def asymmetric_compare(
@@ -498,29 +519,26 @@ def asymmetric_compare(
     cand_bnf: str,
     start: str = "sentence",
 ) -> Dict[str, Any]:
-    """Asymmetric comparison (§2).
-
-    * **Completeness**: generate from *ref*, parse with *cand*.
-      Rejection ⇒ evidence of incompleteness.
-    * **Correctness**: generate from *cand*, parse with *ref*.
-      Rejection ⇒ evidence of incorrectness.
-    """
-    ref_g = Grammar(ref_bnf, start)
-    cand_g = Grammar(cand_bnf, start)
-
-    compl = _compare_direction(ref_g, cand_g, start, start)
-    corr = _compare_direction(cand_g, ref_g, start, start)
-
-    def _ser(d: _DirectionResult) -> Dict[str, Any]:
-        return {
-            "criterion_rates": d.criterion_rates,
-            "overall_rate": d.overall_rate,
-            "total_tests": d.total_tests,
-            "total_accepted": d.total_accepted,
-            "rejected_examples": d.rejected_examples,
-        }
-
-    return {"completeness": _ser(compl), "correctness": _ser(corr)}
+    """Compare a candidate grammar against a golden reference grammar."""
+    reference = Grammar(ref_bnf, start)
+    candidate = Grammar(cand_bnf, start)
+    completeness = _compare_direction(reference, candidate, start, start)
+    correctness = _compare_direction(candidate, reference, start, start)
+    return {
+        "completeness": _serialize_direction(completeness),
+        "correctness": _serialize_direction(correctness),
+        "interpretation": {
+            "completeness": (
+                "CDBC tests generated from the reference and accepted by the candidate"
+            ),
+            "correctness": (
+                "CDBC tests generated from the candidate and accepted by the reference"
+            ),
+            "claim_scope": (
+                "Test-based evidence only; no counterexample is not a proof of CFG equivalence"
+            ),
+        },
+    }
 
 
 def symmetric_compare(
@@ -528,78 +546,114 @@ def symmetric_compare(
     bnf_b: str,
     start: str = "sentence",
 ) -> Dict[str, Any]:
-    """Symmetric comparison (§2): both directions + equivalence score."""
-    g_a = Grammar(bnf_a, start)
-    g_b = Grammar(bnf_b, start)
+    """Run the primary CDBC comparison in both directions.
 
-    a2b = _compare_direction(g_a, g_b, start, start)
-    b2a = _compare_direction(g_b, g_a, start, start)
+    No combined scalar is returned because directional acceptance rates have
+    distinct meanings and a scalar could be misread as proof-level equivalence.
+    """
+    grammar_a = Grammar(bnf_a, start)
+    grammar_b = Grammar(bnf_b, start)
+    a_to_b = _compare_direction(grammar_a, grammar_b, start, start)
+    b_to_a = _compare_direction(grammar_b, grammar_a, start, start)
 
-    equiv = math.sqrt(a2b.overall_rate * b2a.overall_rate)
-
-    evidence: List[Dict[str, str]] = []
-    for s in a2b.rejected_examples:
+    evidence: list[dict[str, str]] = []
+    for sentence in a_to_b.rejected_examples:
         evidence.append(
-            {"direction": "A→B", "sentence": s, "meaning": "A generates but B rejects"}
+            {
+                "direction": "A→B",
+                "criterion": PRIMARY_CRITERION,
+                "sentence": sentence,
+                "meaning": "A generates this CDBC witness but B rejects it",
+            }
         )
-    for s in b2a.rejected_examples:
+    for sentence in b_to_a.rejected_examples:
         evidence.append(
-            {"direction": "B→A", "sentence": s, "meaning": "B generates but A rejects"}
+            {
+                "direction": "B→A",
+                "criterion": PRIMARY_CRITERION,
+                "sentence": sentence,
+                "meaning": "B generates this CDBC witness but A rejects it",
+            }
         )
-
-    def _rates(d: _DirectionResult) -> Dict[str, Any]:
-        return {
-            "criterion_rates": d.criterion_rates,
-            "overall_rate": d.overall_rate,
-            "total_tests": d.total_tests,
-            "total_accepted": d.total_accepted,
-        }
 
     return {
-        "a_to_b": _rates(a2b),
-        "b_to_a": _rates(b2a),
-        "equivalence_score": equiv,
+        "a_to_b": _serialize_direction(a_to_b),
+        "b_to_a": _serialize_direction(b_to_a),
         "evidence_of_nonequivalence": evidence,
+        "no_cdbc_counterexample_found": not evidence,
+        "claim_scope": (
+            "The result concerns generated CDBC witnesses over the normalized "
+            "surface language and is not a proof of CFG equivalence."
+        ),
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Nonterminal matching  (§5 of the paper)
-# ═══════════════════════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
+# Nonterminal matching
+# ---------------------------------------------------------------------------
 
 
 @dataclass
 class NonterminalMatch:
-    """A classified match between nonterminals of two grammars."""
-
     ref_nt: str
     cand_nt: str
-    match_type: str  # perfect | nearlyPerfect | exclusive | probable | …
+    match_type: str
     acceptance_rate: float
 
 
 def _build_acceptance_matrix(
-    ref_g: Grammar,
-    cand_g: Grammar,
+    reference: Grammar,
+    candidate: Grammar,
 ) -> Dict[str, Dict[str, float]]:
-    """Build the acceptance matrix (§5).
-
-    ``matrix[ref_nt][cand_nt]`` = fraction of *ref_nt*'s CDBC test data
-    accepted when parsed starting at *cand_nt*.
-    """
     matrix: Dict[str, Dict[str, float]] = {}
-
-    for ref_nt in sorted(ref_g.nonterminals):
-        tests = generate_cdbc(ref_g, ref_nt)
+    for ref_nt in sorted(reference.nonterminals):
+        tests = generate_cdbc(reference, ref_nt)
         if not tests:
             continue
-
         matrix[ref_nt] = {}
-        for cand_nt in sorted(cand_g.nonterminals):
-            n_ok = sum(1 for s in tests if in_language(s, cand_g.rules, cand_nt))
-            matrix[ref_nt][cand_nt] = n_ok / len(tests)
-
+        for cand_nt in sorted(candidate.nonterminals):
+            accepted = sum(
+                1
+                for sentence in tests
+                if in_language(sentence, candidate.rules, cand_nt)
+            )
+            matrix[ref_nt][cand_nt] = accepted / len(tests)
     return matrix
+
+
+def _is_exclusive(
+    matrix: Dict[str, Dict[str, float]],
+    ref_nt: str,
+    cand_nt: str,
+    remaining_ref: Set[str],
+    remaining_cand: Set[str],
+) -> bool:
+    row_exclusive = all(
+        matrix.get(ref_nt, {}).get(other, 0.0) == 0.0
+        for other in remaining_cand
+        if other != cand_nt
+    )
+    column_exclusive = all(
+        matrix.get(other, {}).get(cand_nt, 0.0) == 0.0
+        for other in remaining_ref
+        if other != ref_nt
+    )
+    return row_exclusive and column_exclusive
+
+
+def _best_candidate(
+    matrix: Dict[str, Dict[str, float]],
+    ref_nt: str,
+    candidates: Set[str],
+) -> tuple[Optional[str], float]:
+    ranked = sorted(
+        ((matrix.get(ref_nt, {}).get(cand, 0.0), cand) for cand in candidates),
+        key=lambda item: (-item[0], item[1]),
+    )
+    if not ranked or ranked[0][0] <= 0.0:
+        return None, 0.0
+    rate, candidate = ranked[0]
+    return candidate, rate
 
 
 def _apply_matching_rules(
@@ -607,242 +661,124 @@ def _apply_matching_rules(
     ref_nts: Set[str],
     cand_nts: Set[str],
 ) -> List[NonterminalMatch]:
-    """Apply matching rules from §5 in prescribed order.
+    """Apply deterministic one-to-one matching heuristics from the paper."""
+    matches: list[NonterminalMatch] = []
+    remaining_ref = set(ref_nts) & set(matrix)
+    remaining_cand = set(cand_nts)
 
-    Each successful match removes the involved nonterminals from further
-    consideration.  Rules attempted (in order):
-
-    1. universal  2. void  3. perfect  4. nearlyPerfect  5. exclusive
-    6. probable  7. block  8. probableBlock  9. maximum
-    """
-    matches: List[NonterminalMatch] = []
-    uref = set(matrix.keys())
-    ucand = set(cand_nts)
-
-    # ── 1. universal(·, y) ──────────────────────────────────────────────
-    for y in sorted(ucand):
-        if not uref:
+    # universal(·, y): y accepts all tests for more than 75% of reference NTs.
+    for cand_nt in sorted(tuple(remaining_cand)):
+        if not remaining_ref:
             break
-        accepting = sum(1 for x in uref if matrix.get(x, {}).get(y, 0) > 0)
-        if accepting > 0.75 * len(uref):
+        fully_accepted = sum(
+            matrix.get(ref_nt, {}).get(cand_nt, 0.0) == 1.0
+            for ref_nt in remaining_ref
+        )
+        if fully_accepted > 0.75 * len(remaining_ref):
             matches.append(
-                NonterminalMatch("*", y, "universal", accepting / len(uref))
+                NonterminalMatch(
+                    "*", cand_nt, "universal", fully_accepted / len(remaining_ref)
+                )
             )
-            ucand.discard(y)
+            remaining_cand.remove(cand_nt)
 
-    # ── 2. void(x, ·) ──────────────────────────────────────────────────
-    for x in sorted(uref):
-        best = max((matrix.get(x, {}).get(y, 0) for y in ucand), default=0)
+    # void(x, ·): no candidate accepts at least 25% of x's tests.
+    void_refs: set[str] = set()
+    for ref_nt in sorted(remaining_ref):
+        best = max(
+            (matrix.get(ref_nt, {}).get(cand, 0.0) for cand in remaining_cand),
+            default=0.0,
+        )
         if best < 0.25:
-            matches.append(NonterminalMatch(x, "*", "void", best))
-    uref -= {m.ref_nt for m in matches if m.match_type == "void"}
+            matches.append(NonterminalMatch(ref_nt, "*", "void", best))
+            void_refs.add(ref_nt)
+    remaining_ref -= void_refs
 
-    # ── 3–9: iterative matching ─────────────────────────────────────────
-    changed = True
-    while changed:
-        changed = False
+    while remaining_ref and remaining_cand:
+        made_match = False
 
-        # 3. perfect
-        if not changed:
-            changed = _match_perfect(matrix, uref, ucand, matches)
-        # 4. nearlyPerfect
-        if not changed:
-            changed = _match_nearly_perfect(matrix, uref, ucand, matches)
-        # 5. exclusive
-        if not changed:
-            changed = _match_exclusive(matrix, uref, ucand, matches)
-        # 6. probable
-        if not changed:
-            changed = _match_probable(matrix, uref, ucand, matches)
-        # 7. block
-        if not changed:
-            changed = _match_block(matrix, uref, ucand, matches, threshold=0.75)
-        # 8. probableBlock
-        if not changed:
-            changed = _match_block(
-                matrix, uref, ucand, matches, threshold=0.25, label="probableBlock"
-            )
-        # 9. maximum
-        if not changed:
-            changed = _match_maximum(matrix, uref, ucand, matches)
+        # Perfect and nearly-perfect exclusive matches.
+        for label, threshold, strict in (
+            ("perfect", 1.0, False),
+            ("nearlyPerfect", 0.75, True),
+        ):
+            for ref_nt in sorted(remaining_ref):
+                for cand_nt in sorted(remaining_cand):
+                    rate = matrix.get(ref_nt, {}).get(cand_nt, 0.0)
+                    threshold_ok = rate == threshold if not strict else rate > threshold
+                    if threshold_ok and _is_exclusive(
+                        matrix, ref_nt, cand_nt, remaining_ref, remaining_cand
+                    ):
+                        matches.append(
+                            NonterminalMatch(ref_nt, cand_nt, label, rate)
+                        )
+                        remaining_ref.remove(ref_nt)
+                        remaining_cand.remove(cand_nt)
+                        made_match = True
+                        break
+                if made_match:
+                    break
+            if made_match:
+                break
+        if made_match:
+            continue
 
-    # Remaining ⇒ none
-    for x in sorted(uref):
-        matches.append(NonterminalMatch(x, "", "none", 0.0))
+        # Exclusive best column.
+        for ref_nt in sorted(remaining_ref):
+            cand_nt, rate = _best_candidate(matrix, ref_nt, remaining_cand)
+            if cand_nt is None or rate <= 0.75:
+                continue
+            if all(
+                matrix.get(other, {}).get(cand_nt, 0.0) == 0.0
+                for other in remaining_ref
+                if other != ref_nt
+            ):
+                matches.append(
+                    NonterminalMatch(ref_nt, cand_nt, "exclusive", rate)
+                )
+                remaining_ref.remove(ref_nt)
+                remaining_cand.remove(cand_nt)
+                made_match = True
+                break
+        if made_match:
+            continue
 
+        # Probable: exactly one candidate accepts any test, and it accepts >=25%.
+        for ref_nt in sorted(remaining_ref):
+            positive = [
+                (cand, matrix.get(ref_nt, {}).get(cand, 0.0))
+                for cand in sorted(remaining_cand)
+                if matrix.get(ref_nt, {}).get(cand, 0.0) > 0.0
+            ]
+            if len(positive) == 1 and positive[0][1] >= 0.25:
+                cand_nt, rate = positive[0]
+                matches.append(
+                    NonterminalMatch(ref_nt, cand_nt, "probable", rate)
+                )
+                remaining_ref.remove(ref_nt)
+                remaining_cand.remove(cand_nt)
+                made_match = True
+                break
+        if made_match:
+            continue
+
+        # Deterministic maximum fallback.
+        for ref_nt in sorted(remaining_ref):
+            cand_nt, rate = _best_candidate(matrix, ref_nt, remaining_cand)
+            if cand_nt is not None:
+                matches.append(
+                    NonterminalMatch(ref_nt, cand_nt, "maximum", rate)
+                )
+                remaining_ref.remove(ref_nt)
+                remaining_cand.remove(cand_nt)
+                made_match = True
+                break
+        if not made_match:
+            break
+
+    for ref_nt in sorted(remaining_ref):
+        matches.append(NonterminalMatch(ref_nt, "", "none", 0.0))
     return matches
-
-
-# --------------- individual matching-rule helpers -------------------------
-
-
-def _match_perfect(
-    matrix: Dict[str, Dict[str, float]],
-    uref: Set[str],
-    ucand: Set[str],
-    matches: List[NonterminalMatch],
-) -> bool:
-    for x in sorted(uref):
-        for y in sorted(ucand):
-            rate = matrix.get(x, {}).get(y, 0)
-            if rate < 1.0:
-                continue
-            if _is_exclusive(matrix, x, y, uref, ucand):
-                matches.append(NonterminalMatch(x, y, "perfect", rate))
-                uref.discard(x)
-                ucand.discard(y)
-                return True
-    return False
-
-
-def _match_nearly_perfect(
-    matrix: Dict[str, Dict[str, float]],
-    uref: Set[str],
-    ucand: Set[str],
-    matches: List[NonterminalMatch],
-) -> bool:
-    for x in sorted(uref):
-        for y in sorted(ucand):
-            rate = matrix.get(x, {}).get(y, 0)
-            if rate <= 0.75:
-                continue
-            if _is_exclusive(matrix, x, y, uref, ucand):
-                matches.append(NonterminalMatch(x, y, "nearlyPerfect", rate))
-                uref.discard(x)
-                ucand.discard(y)
-                return True
-    return False
-
-
-def _match_exclusive(
-    matrix: Dict[str, Dict[str, float]],
-    uref: Set[str],
-    ucand: Set[str],
-    matches: List[NonterminalMatch],
-) -> bool:
-    for x in sorted(uref):
-        best_y, best_r = _best_cand(matrix, x, ucand)
-        if best_y is None or best_r <= 0.75:
-            continue
-        y_excl = all(
-            matrix.get(ox, {}).get(best_y, 0) == 0 for ox in uref if ox != x
-        )
-        if y_excl:
-            matches.append(NonterminalMatch(x, best_y, "exclusive", best_r))
-            uref.discard(x)
-            ucand.discard(best_y)
-            return True
-    return False
-
-
-def _match_probable(
-    matrix: Dict[str, Dict[str, float]],
-    uref: Set[str],
-    ucand: Set[str],
-    matches: List[NonterminalMatch],
-) -> bool:
-    for x in sorted(uref):
-        cands = [
-            (y, matrix.get(x, {}).get(y, 0))
-            for y in ucand
-            if matrix.get(x, {}).get(y, 0) >= 0.25
-        ]
-        if len(cands) == 1:
-            y, rate = cands[0]
-            matches.append(NonterminalMatch(x, y, "probable", rate))
-            uref.discard(x)
-            ucand.discard(y)
-            return True
-    return False
-
-
-def _match_block(
-    matrix: Dict[str, Dict[str, float]],
-    uref: Set[str],
-    ucand: Set[str],
-    matches: List[NonterminalMatch],
-    threshold: float = 0.75,
-    label: str = "block",
-) -> bool:
-    for x in sorted(uref):
-        x_cands = frozenset(
-            y for y in ucand if matrix.get(x, {}).get(y, 0) > threshold
-        )
-        if len(x_cands) < 2:
-            continue
-        block_refs = {x}
-        for ox in uref:
-            if ox == x:
-                continue
-            ox_cands = frozenset(
-                y for y in ucand if matrix.get(ox, {}).get(y, 0) > threshold
-            )
-            if ox_cands == x_cands:
-                block_refs.add(ox)
-        if len(block_refs) >= 2 and len(block_refs) == len(x_cands):
-            remaining = set(x_cands)
-            for bx in sorted(block_refs):
-                by = max(remaining, key=lambda y: matrix.get(bx, {}).get(y, 0))
-                rate = matrix.get(bx, {}).get(by, 0)
-                matches.append(NonterminalMatch(bx, by, label, rate))
-                remaining.discard(by)
-            uref -= block_refs
-            ucand -= set(x_cands)
-            return True
-    return False
-
-
-def _match_maximum(
-    matrix: Dict[str, Dict[str, float]],
-    uref: Set[str],
-    ucand: Set[str],
-    matches: List[NonterminalMatch],
-) -> bool:
-    for x in sorted(uref):
-        best_y, best_r = _best_cand(matrix, x, ucand)
-        if best_y and best_r > 0:
-            matches.append(NonterminalMatch(x, best_y, "maximum", best_r))
-            uref.discard(x)
-            ucand.discard(best_y)
-            return True
-    return False
-
-
-# --------------- tiny helpers used above ----------------------------------
-
-
-def _is_exclusive(
-    matrix: Dict[str, Dict[str, float]],
-    x: str,
-    y: str,
-    uref: Set[str],
-    ucand: Set[str],
-) -> bool:
-    x_excl = all(
-        matrix.get(x, {}).get(oy, 0) == 0 for oy in ucand if oy != y
-    )
-    y_excl = all(
-        matrix.get(ox, {}).get(y, 0) == 0 for ox in uref if ox != x
-    )
-    return x_excl and y_excl
-
-
-def _best_cand(
-    matrix: Dict[str, Dict[str, float]],
-    x: str,
-    ucand: Set[str],
-) -> Tuple[Optional[str], float]:
-    best_y: Optional[str] = None
-    best_r = 0.0
-    for y in sorted(ucand):
-        r = matrix.get(x, {}).get(y, 0)
-        if r > best_r:
-            best_r = r
-            best_y = y
-    return best_y, best_r
-
-
-# ── public entry point for nonterminal matching ──────────────────────────
 
 
 def match_nonterminals(
@@ -850,95 +786,380 @@ def match_nonterminals(
     cand_bnf: str,
     start: str = "sentence",
 ) -> Dict[str, Any]:
-    """Full nonterminal matching (§5).
-
-    Returns acceptance matrix and classified matches.
-    """
-    ref_g = Grammar(ref_bnf, start)
-    cand_g = Grammar(cand_bnf, start)
-
-    matrix = _build_acceptance_matrix(ref_g, cand_g)
-    matches = _apply_matching_rules(matrix, ref_g.nonterminals, cand_g.nonterminals)
-
+    reference = Grammar(ref_bnf, start)
+    candidate = Grammar(cand_bnf, start)
+    matrix = _build_acceptance_matrix(reference, candidate)
+    matches = _apply_matching_rules(
+        matrix, reference.nonterminals, candidate.nonterminals
+    )
     return {
         "matrix": matrix,
         "matches": [
             {
-                "ref_nt": m.ref_nt,
-                "cand_nt": m.cand_nt,
-                "match_type": m.match_type,
-                "acceptance_rate": m.acceptance_rate,
+                "ref_nt": match.ref_nt,
+                "cand_nt": match.cand_nt,
+                "match_type": match.match_type,
+                "acceptance_rate": match.acceptance_rate,
             }
-            for m in matches
+            for match in matches
         ],
-        "ref_nonterminals": sorted(ref_g.nonterminals),
-        "cand_nonterminals": sorted(cand_g.nonterminals),
+        "ref_nonterminals": sorted(reference.nonterminals),
+        "cand_nonterminals": sorted(candidate.nonterminals),
     }
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Main entry point
-# ═══════════════════════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
+# Parse-tree comparison
+# ---------------------------------------------------------------------------
+
+
+def _candidate_to_reference_label_map(
+    matching_result: Dict[str, Any],
+) -> Dict[str, str]:
+    """Invert usable one-to-one matches for labeled tree comparison."""
+    label_map: dict[str, str] = {}
+    excluded = {"universal", "void", "none"}
+    for match in matching_result["matches"]:
+        if match["match_type"] in excluded:
+            continue
+        ref_nt = match["ref_nt"]
+        cand_nt = match["cand_nt"]
+        if ref_nt and ref_nt != "*" and cand_nt and cand_nt != "*":
+            label_map[cand_nt] = ref_nt
+    return label_map
+
+
+def _constituent_counter(
+    tree: ParseTree,
+    *,
+    labeled: bool,
+    candidate_label_map: Optional[Dict[str, str]] = None,
+    exclude_root: bool = True,
+) -> Counter[tuple[Any, ...]]:
+    """Extract nonterminal constituent spans as a multiset.
+
+    Terminal leaves are excluded because surface membership already compares
+    them.  Unary/preterminal and zero-length epsilon constituents are retained;
+    this is important for morphology-oriented puzzle grammars.  The root is
+    excluded because it trivially spans the whole sentence.
+    """
+    counter: Counter[tuple[Any, ...]] = Counter()
+
+    def visit(node: ParseTree, is_root: bool) -> None:
+        if not node.is_terminal and not (exclude_root and is_root):
+            if labeled:
+                label = node.symbol
+                if candidate_label_map is not None:
+                    label = candidate_label_map.get(
+                        label, f"candidate::{label}"
+                    )
+                counter[(label, node.start, node.end)] += 1
+            else:
+                counter[(node.start, node.end)] += 1
+        for child in node.children:
+            visit(child, False)
+
+    visit(tree, True)
+    return counter
+
+
+def _counter_prf(
+    reference: Counter[tuple[Any, ...]],
+    candidate: Counter[tuple[Any, ...]],
+) -> Dict[str, float | int]:
+    intersection = reference & candidate
+    matched = sum(intersection.values())
+    reference_total = sum(reference.values())
+    candidate_total = sum(candidate.values())
+    if reference_total == 0 and candidate_total == 0:
+        precision = recall = f1 = 1.0
+    else:
+        precision = matched / candidate_total if candidate_total else 0.0
+        recall = matched / reference_total if reference_total else 0.0
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if precision + recall
+            else 0.0
+        )
+    return {
+        "matched": matched,
+        "reference_total": reference_total,
+        "candidate_total": candidate_total,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "exact": reference == candidate,
+    }
+
+
+def _best_tree_pair(
+    reference_trees: List[ParseTree],
+    candidate_trees: List[ParseTree],
+    label_map: Dict[str, str],
+) -> Dict[str, Any]:
+    """Select the most structurally similar pair among bounded parse sets.
+
+    Selection is optimistic under ambiguity: maximize unlabeled F1 first, then
+    mapped-labeled F1, then use deterministic parse order as a tie-breaker.
+    """
+    best: Optional[Dict[str, Any]] = None
+    best_key: tuple[float, float, int, int] | None = None
+    for ref_index, ref_tree in enumerate(reference_trees):
+        ref_unlabeled = _constituent_counter(ref_tree, labeled=False)
+        ref_labeled = _constituent_counter(ref_tree, labeled=True)
+        for cand_index, cand_tree in enumerate(candidate_trees):
+            cand_unlabeled = _constituent_counter(cand_tree, labeled=False)
+            cand_labeled = _constituent_counter(
+                cand_tree,
+                labeled=True,
+                candidate_label_map=label_map,
+            )
+            unlabeled = _counter_prf(ref_unlabeled, cand_unlabeled)
+            labeled = _counter_prf(ref_labeled, cand_labeled)
+            key = (
+                float(unlabeled["f1"]),
+                float(labeled["f1"]),
+                -ref_index,
+                -cand_index,
+            )
+            if best_key is None or key > best_key:
+                best_key = key
+                best = {
+                    "reference_index": ref_index,
+                    "candidate_index": cand_index,
+                    "reference_tree": ref_tree,
+                    "candidate_tree": cand_tree,
+                    "reference_unlabeled": ref_unlabeled,
+                    "candidate_unlabeled": cand_unlabeled,
+                    "reference_labeled": ref_labeled,
+                    "candidate_labeled": cand_labeled,
+                    "unlabeled": unlabeled,
+                    "mapped_labeled": labeled,
+                }
+    if best is None:
+        raise ValueError("At least one parse tree from each grammar is required")
+    return best
+
+
+def compare_parse_trees(
+    ref_bnf: str,
+    cand_bnf: str,
+    start: str = "sentence",
+    *,
+    max_trees_per_sentence: int = 32,
+    matching_result: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compare constituent analyses on reference-generated CDBC witnesses.
+
+    Only reference CDBC sentences accepted by both grammars enter the structural
+    score.  Rejected reference witnesses remain language-level incompleteness
+    evidence and are listed separately.  For ambiguous grammars, up to
+    ``max_trees_per_sentence`` parses are generated per grammar and the best
+    pair is selected, making the metric an explicitly optimistic agreement
+    estimate under bounded ambiguity.
+    """
+    reference = Grammar(ref_bnf, start)
+    candidate = Grammar(cand_bnf, start)
+    matching = matching_result or match_nonterminals(ref_bnf, cand_bnf, start)
+    label_map = _candidate_to_reference_label_map(matching)
+    sentences = generate_cdbc(reference, start)
+
+    details: list[dict[str, Any]] = []
+    candidate_rejections: list[str] = []
+    parse_failures: list[dict[str, str]] = []
+    aggregate_ref_unlabeled: Counter[tuple[Any, ...]] = Counter()
+    aggregate_cand_unlabeled: Counter[tuple[Any, ...]] = Counter()
+    aggregate_ref_labeled: Counter[tuple[Any, ...]] = Counter()
+    aggregate_cand_labeled: Counter[tuple[Any, ...]] = Counter()
+    macro_unlabeled: list[float] = []
+    macro_labeled: list[float] = []
+    exact_unlabeled = 0
+    exact_labeled = 0
+
+    for sentence in sentences:
+        if not in_language(sentence, candidate.rules, start):
+            candidate_rejections.append(sentence)
+            continue
+        reference_trees = parse_trees(
+            sentence,
+            reference.rules,
+            start,
+            max_trees=max_trees_per_sentence,
+        )
+        candidate_trees = parse_trees(
+            sentence,
+            candidate.rules,
+            start,
+            max_trees=max_trees_per_sentence,
+        )
+        if not reference_trees or not candidate_trees:
+            parse_failures.append(
+                {
+                    "sentence": sentence,
+                    "reason": "accepted by membership check but no parse tree returned",
+                }
+            )
+            continue
+
+        best = _best_tree_pair(reference_trees, candidate_trees, label_map)
+        aggregate_ref_unlabeled.update(best["reference_unlabeled"])
+        aggregate_cand_unlabeled.update(best["candidate_unlabeled"])
+        aggregate_ref_labeled.update(best["reference_labeled"])
+        aggregate_cand_labeled.update(best["candidate_labeled"])
+        macro_unlabeled.append(float(best["unlabeled"]["f1"]))
+        macro_labeled.append(float(best["mapped_labeled"]["f1"]))
+        exact_unlabeled += int(bool(best["unlabeled"]["exact"]))
+        exact_labeled += int(bool(best["mapped_labeled"]["exact"]))
+
+        details.append(
+            {
+                "sentence": sentence,
+                "reference_parse_count_returned": len(reference_trees),
+                "candidate_parse_count_returned": len(candidate_trees),
+                "reference_parse_limit_reached": (
+                    len(reference_trees) == max_trees_per_sentence
+                ),
+                "candidate_parse_limit_reached": (
+                    len(candidate_trees) == max_trees_per_sentence
+                ),
+                "selected_reference_parse_index": best["reference_index"],
+                "selected_candidate_parse_index": best["candidate_index"],
+                "unlabeled": best["unlabeled"],
+                "mapped_labeled": best["mapped_labeled"],
+                "reference_tree": best["reference_tree"].bracketed(),
+                "candidate_tree": best["candidate_tree"].bracketed(),
+            }
+        )
+
+    analyzed_count = len(details)
+    micro_unlabeled = _counter_prf(
+        aggregate_ref_unlabeled, aggregate_cand_unlabeled
+    )
+    micro_labeled = _counter_prf(
+        aggregate_ref_labeled, aggregate_cand_labeled
+    )
+    return {
+        "test_source": "reference CDBC witnesses",
+        "reference_cdbc_count": len(sentences),
+        "shared_accepted_count": analyzed_count,
+        "analysis_coverage": analyzed_count / len(sentences) if sentences else 0.0,
+        "candidate_rejections": sorted(
+            candidate_rejections, key=lambda text: (len(text), text)
+        ),
+        "parse_failures": parse_failures,
+        "max_trees_per_sentence": max_trees_per_sentence,
+        "ambiguity_policy": (
+            "best pair among at most max_trees_per_sentence parses; optimistic"
+        ),
+        "constituent_policy": {
+            "unit": "normalized character span",
+            "terminal_leaves_included": False,
+            "root_included": False,
+            "unary_and_preterminal_nodes_included": True,
+            "epsilon_constituents_included": True,
+        },
+        "candidate_to_reference_label_map": label_map,
+        "unlabeled_constituent_micro": micro_unlabeled,
+        "unlabeled_constituent_macro_f1": (
+            sum(macro_unlabeled) / analyzed_count if analyzed_count else 0.0
+        ),
+        "mapped_labeled_constituent_micro": micro_labeled,
+        "mapped_labeled_constituent_macro_f1": (
+            sum(macro_labeled) / analyzed_count if analyzed_count else 0.0
+        ),
+        "exact_unlabeled_tree_rate": (
+            exact_unlabeled / analyzed_count if analyzed_count else 0.0
+        ),
+        "exact_mapped_labeled_tree_rate": (
+            exact_labeled / analyzed_count if analyzed_count else 0.0
+        ),
+        "per_sentence": details,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Full comparison
+# ---------------------------------------------------------------------------
+
+
+def _grammar_metrics(grammar: Grammar) -> Dict[str, int]:
+    terminals = {
+        symbol
+        for productions in grammar.rules.values()
+        for production in productions
+        for symbol in production
+        if symbol not in grammar.nonterminals and symbol
+    }
+    reachable = grammar.reachable_nonterminals(grammar.start)
+    return {
+        "nonterminals": len(grammar.nonterminals),
+        "reachable_nonterminals": len(reachable),
+        "unreachable_nonterminals": len(grammar.nonterminals - reachable),
+        "productions": sum(len(productions) for productions in grammar.rules.values()),
+        "terminals": len(terminals),
+    }
 
 
 def compare_grammars(
     ref_bnf: str,
     cand_bnf: str,
     start: str = "sentence",
+    *,
+    max_trees_per_sentence: int = 32,
 ) -> Dict[str, Any]:
-    """Full grammar comparison: symmetric comparison + nonterminal matching.
-
-    Parameters
-    ----------
-    ref_bnf : str
-        BNF text of the reference grammar.
-    cand_bnf : str
-        BNF text of the candidate grammar.
-    start : str
-        Start symbol (default ``'sentence'``).
-
-    Returns
-    -------
-    dict
-        ``comparison``  — symmetric comparison (per-criterion rates, evidence).
-        ``nonterminal_matching`` — acceptance matrix + match classifications.
-        ``metrics`` — grammar size metrics (nonterminals, productions, terminals).
-        ``summary`` — overall equivalence score, direction rates, match counts.
-    """
-    sym_result = symmetric_compare(ref_bnf, cand_bnf, start)
-    nt_result = match_nonterminals(ref_bnf, cand_bnf, start)
-
-    def _metrics(g: Grammar) -> Dict[str, int]:
-        terminals = {
-            sym
-            for prods in g.rules.values()
-            for prod in prods
-            for sym in prod
-            if sym not in g.nonterminals and sym
-        }
-        return {
-            "nonterminals": len(g.nonterminals),
-            "productions": sum(len(p) for p in g.rules.values()),
-            "terminals": len(terminals),
-        }
-
-    ref_g = Grammar(ref_bnf, start)
-    cand_g = Grammar(cand_bnf, start)
+    """Full language, nonterminal, and parse-tree comparison."""
+    reference = Grammar(ref_bnf, start)
+    candidate = Grammar(cand_bnf, start)
+    language = symmetric_compare(ref_bnf, cand_bnf, start)
+    matching = match_nonterminals(ref_bnf, cand_bnf, start)
+    tree_comparison = compare_parse_trees(
+        ref_bnf,
+        cand_bnf,
+        start,
+        max_trees_per_sentence=max_trees_per_sentence,
+        matching_result=matching,
+    )
 
     match_counts: Dict[str, int] = {}
-    for m in nt_result["matches"]:
-        mt = m["match_type"]
-        match_counts[mt] = match_counts.get(mt, 0) + 1
+    for match in matching["matches"]:
+        label = match["match_type"]
+        match_counts[label] = match_counts.get(label, 0) + 1
 
     return {
-        "comparison": sym_result,
-        "nonterminal_matching": nt_result,
-        "metrics": {"reference": _metrics(ref_g), "candidate": _metrics(cand_g)},
+        "comparison": language,
+        "parse_tree_comparison": tree_comparison,
+        "nonterminal_matching": matching,
+        "metrics": {
+            "reference": _grammar_metrics(reference),
+            "candidate": _grammar_metrics(candidate),
+        },
         "summary": {
-            "equivalence_score": sym_result["equivalence_score"],
-            "ref_to_cand_rate": sym_result["a_to_b"]["overall_rate"],
-            "cand_to_ref_rate": sym_result["b_to_a"]["overall_rate"],
+            "primary_criterion": PRIMARY_CRITERION,
+            "ref_to_cand_cdbc_rate": language["a_to_b"]["primary_rate"],
+            "cand_to_ref_cdbc_rate": language["b_to_a"]["primary_rate"],
+            "no_cdbc_counterexample_found": language[
+                "no_cdbc_counterexample_found"
+            ],
+            "evidence_count": len(language["evidence_of_nonequivalence"]),
+            "parse_tree_analysis_coverage": tree_comparison["analysis_coverage"],
+            "unlabeled_constituent_micro_f1": tree_comparison[
+                "unlabeled_constituent_micro"
+            ]["f1"],
+            "mapped_labeled_constituent_micro_f1": tree_comparison[
+                "mapped_labeled_constituent_micro"
+            ]["f1"],
             "match_type_counts": match_counts,
-            "evidence_count": len(sym_result["evidence_of_nonequivalence"]),
+        },
+        "assumptions": {
+            "left_recursion": "not permitted; validated before parsing",
+            "grammar_form": "pure BNF with quoted terminals and angle-bracket nonterminals",
+            "primary_systematic_criterion": PRIMARY_CRITERION,
+            "other_criteria": "diagnostic only",
+            "normalization": (
+                "case-, whitespace-, punctuation-, and diacritic-insensitive"
+            ),
+            "equivalence_claim": (
+                "absence of generated counterexamples is not proof of CFG equivalence"
+            ),
         },
     }

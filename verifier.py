@@ -1,80 +1,86 @@
-import re
-import ast
-import json
-import unicodedata
+"""BNF parsing, normalization, generation, and parsing utilities.
+
+The grammar notation supported here is deliberately small and matches the puzzle
+BNFs used by this project:
+
+    <lhs> ::= "terminal" <nonterminal> | "another terminal"
+
+Assumptions
+-----------
+* Alternatives are separated with ``|``.
+* Terminals are double-quoted.
+* Nonterminals are written as ``<name>``.
+* The empty terminal ``""`` represents epsilon.
+* Grammars used for parsing do not contain left recursion.  The parser checks
+  this assumption and raises ``UnsupportedGrammarError`` when it is violated.
+* Recognition and parse-tree construction operate on ``norm(text)``; therefore
+  case, whitespace, punctuation, and diacritics are ignored by default.
+"""
+
+from __future__ import annotations
+
 import math
+import re
+import unicodedata
 from collections import deque
+from dataclasses import dataclass
 from functools import lru_cache
 from itertools import product
-from dataclasses import dataclass
-from typing import Dict, List, Tuple, Optional, Any, Set, Generator
-from pathlib import Path
+from typing import Any, Dict, Generator, Iterable, List, Optional, Set, Tuple
 
-import pandas as pd
 
-# ----------------------------
+class BNFError(ValueError):
+    """Base class for malformed or unsupported BNF grammars."""
+
+
+class BNFParseError(BNFError):
+    """Raised when BNF text does not conform to the supported notation."""
+
+
+class UnsupportedGrammarError(BNFError):
+    """Raised when a grammar violates an explicit implementation assumption."""
+
+
+# ---------------------------------------------------------------------------
 # Normalization helpers
-# ----------------------------
+# ---------------------------------------------------------------------------
+
 
 def unicodeconverter(s: str) -> str:
-    """
-    Replaces unicode escape sequences (e.g. \\u00e9) with their corresponding unicode characters.
-    
-    Args:
-        s (str): The input string containing unicode escapes.
-    
-    Returns:
-        str: The converted string.
-    """
-    for x in re.findall(r"\\u([\da-f]{4})", s):
+    """Replace ``\\uXXXX`` escape sequences with Unicode characters."""
+    for x in re.findall(r"\\u([\da-fA-F]{4})", s):
         s = s.replace(f"\\u{x}", chr(int(x, 16)))
     return s
 
+
 def strip_accents(s: str) -> str:
-    """
-    Removes combining diacritical marks (accents) from a string.
-    
-    Args:
-        s (str): The input string.
-        
-    Returns:
-        str: The string without accents.
-    """
+    """Remove combining diacritical marks after NFD decomposition."""
     s = unicodeconverter(s)
-    return ''.join(
-        c for c in unicodedata.normalize('NFD', s)
-        if unicodedata.category(c) != 'Mn'
+    return "".join(
+        c for c in unicodedata.normalize("NFD", s)
+        if unicodedata.category(c) != "Mn"
     )
+
 
 TRAIL_PUNCT_RE = re.compile(r"[.?!]+$")
 INNER_PUNCT_RE = re.compile(r"[\"\'‘’“”\',;:!?()\[\]{}\-–—]+")
 
+
 def normalize_example_for_bnf(s: str) -> str:
-    """
-    Normalizes an example sentence to match the BNF grammar format by stripping punctuation and lowercasing.
-    
-    Args:
-        s (str): The original example sentence.
-        
-    Returns:
-        str: The normalized sentence.
-    """
+    """Normalize an example while retaining word spaces for readability."""
     s = unicodeconverter(s).strip()
     s = TRAIL_PUNCT_RE.sub("", s)
     s = INNER_PUNCT_RE.sub("", s)
     s = " ".join(s.split())
-    s = s.lower()
-    return s
+    return s.lower()
+
 
 def norm(text: str) -> str:
-    """
-    Fully canonicalizes a string by stripping accents, all punctuation, spacing, and lowercasing.
-    
-    Args:
-        text (str): The original text.
-        
-    Returns:
-        str: The canonicalized string with no spaces or accents.
+    """Canonicalize text for grammar comparison.
+
+    The current project policy is case-, spacing-, punctuation-, and
+    diacritic-insensitive comparison.  This means that the framework compares
+    normalized surface languages rather than orthographically exact languages.
     """
     text = unicodeconverter(text)
     text = strip_accents(text)
@@ -82,90 +88,101 @@ def norm(text: str) -> str:
     text = re.sub(r"\s+", "", text)
     return text.lower()
 
+
 def _canon(s: str) -> str:
-    """
-    Canonicalizes a terminal symbol from BNF rule definitions.
-    
-    Args:
-        s (str): The terminal symbol string.
-        
-    Returns:
-        str: The stripped lowercase string.
-    """
-    s = unicodeconverter(s)
-    s = strip_accents(s)
-    s = INNER_PUNCT_RE.sub("", s)
-    s = re.sub(r"\s+", "", s)
-    return s.lower().strip()
+    """Canonicalize a terminal appearing in a BNF production."""
+    return norm(s).strip()
+
 
 ALT_PAREN_RE = re.compile(r"\(([^()]+)\)")
 
-def expand_parenthetical_alternations(s: str) -> list[str]:
-    """
-    Expands optional or alternating substrings in parentheses into multiple variants.
-    e.g., "a (b/c) d" -> ["a b d", "a c d"].
-    
-    Args:
-        s (str): The string with parenthetical blocks.
-        
-    Returns:
-        list[str]: All possible expanded variations.
-    """
-    s = s.strip().replace("／", "/").replace("∕", "/")
 
-    parts = []
-    alts = []
+def expand_parenthetical_alternations(s: str) -> list[str]:
+    """Expand parenthetical slash alternatives used in puzzle examples."""
+    s = s.strip().replace("／", "/").replace("∕", "/")
+    parts: list[str] = []
+    alts: list[list[str]] = []
     last = 0
 
-    for m in ALT_PAREN_RE.finditer(s):
-        parts.append(s[last:m.start()])
-        raw = m.group(1)
-
+    for match in ALT_PAREN_RE.finditer(s):
+        parts.append(s[last:match.start()])
+        raw = match.group(1)
         if "/" in raw:
             options = [opt.strip() for opt in raw.split("/") if opt.strip()]
             if not options:
-                options = [m.group(0)]
+                options = [match.group(0)]
         else:
-            options = [m.group(0)]
-
+            options = [match.group(0)]
         alts.append(options)
-        last = m.end()
+        last = match.end()
 
     parts.append(s[last:])
-
     if not alts:
         return [" ".join(s.split())]
 
-    expanded = []
+    expanded: list[str] = []
     for choice_tuple in product(*alts):
-        out = []
+        out: list[str] = []
         for i, chunk in enumerate(parts):
             out.append(chunk)
             if i < len(choice_tuple):
                 out.append(choice_tuple[i])
         expanded.append("".join(out))
-
     return [" ".join(x.split()) for x in expanded]
 
-# ----------------------------
-# 1. parse_bnf
-# ----------------------------
-def parse_bnf(bnf: str) -> dict[str, list[list[str]]]:
-    """
-    Parses a BNF grammar text block into a dictionary representation mapping lhs (str) to rhs (list of list of str).
-    
-    Args:
-        bnf (str): Raw multi-line string defining BNF rules `<lhs> ::= rhs`.
-        
-    Returns:
-        dict[str, list[list[str]]]: Graph-like structure mapping LHS variables to a list of possible production rules (RHS sequences).
+
+# ---------------------------------------------------------------------------
+# BNF parsing and validation
+# ---------------------------------------------------------------------------
+
+
+_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|<[^>]+>')
+_RULE_RE = re.compile(r"^\s*<([^>]+)>\s*::=\s*(.*)\s*$")
+
+
+def _split_alternatives(rhs: str) -> list[str]:
+    """Split an RHS at ``|`` characters outside quoted terminals."""
+    alternatives: list[str] = []
+    current: list[str] = []
+    in_quote = False
+    escaped = False
+    for char in rhs:
+        if escaped:
+            current.append(char)
+            escaped = False
+            continue
+        if char == "\\" and in_quote:
+            current.append(char)
+            escaped = True
+            continue
+        if char == '"':
+            in_quote = not in_quote
+            current.append(char)
+            continue
+        if char == "|" and not in_quote:
+            alternatives.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    if in_quote:
+        raise BNFParseError("Unterminated quoted terminal in production RHS")
+    alternatives.append("".join(current).strip())
+    return alternatives
+
+
+def parse_bnf(bnf: str, *, strict: bool = True) -> dict[str, list[list[str]]]:
+    """Parse the restricted BNF notation into ``lhs -> alternatives``.
+
+    In strict mode, malformed lines, unsupported RHS text, empty alternatives,
+    and undefined nonterminal references raise ``BNFParseError``.  Strict mode
+    is used by the comparison framework to avoid silently changing the grammar.
     """
     grammar: dict[str, list[list[str]]] = {}
-
+    referenced_nonterminals: set[str] = set()
     current_lhs: str | None = None
     current_rhs_parts: list[str] = []
 
-    def flush_rule():
+    def flush_rule() -> None:
         nonlocal current_lhs, current_rhs_parts
         if current_lhs is None:
             current_rhs_parts = []
@@ -173,140 +190,415 @@ def parse_bnf(bnf: str) -> dict[str, list[list[str]]]:
 
         rhs_block = " ".join(current_rhs_parts).strip()
         if not rhs_block:
-            current_lhs = None
-            current_rhs_parts = []
-            return
+            raise BNFParseError(f"Rule <{current_lhs}> has an empty RHS")
 
-        prods: list[list[str]] = []
-        for alt in re.split(r"\s*\|\s*", rhs_block):
+        productions: list[list[str]] = []
+        for alternative_index, alternative in enumerate(
+            _split_alternatives(rhs_block)
+        ):
+            if alternative == "":
+                raise BNFParseError(
+                    f"Rule <{current_lhs}> contains an empty alternative; "
+                    'use "" for epsilon'
+                )
+
             symbols: list[str] = []
-            for tok in re.findall(r'"[^"]*"|<[^>]+>', alt):
-                if tok.startswith('"'):              # terminal
-                    symbols.append(_canon(tok[1:-1]))
-                else:                                # non-terminal
-                    symbols.append(tok[1:-1].strip())
-            if symbols:
-                prods.append(symbols)
+            cursor = 0
+            for token_match in _TOKEN_RE.finditer(alternative):
+                gap = alternative[cursor:token_match.start()]
+                if strict and gap.strip():
+                    raise BNFParseError(
+                        f"Unsupported text in <{current_lhs}> alternative "
+                        f"{alternative_index}: {gap.strip()!r}"
+                    )
+                token = token_match.group(0)
+                if token.startswith('"'):
+                    raw = token[1:-1]
+                    try:
+                        raw = bytes(raw, "utf-8").decode("unicode_escape") \
+                            if "\\" in raw else raw
+                    except UnicodeDecodeError as exc:
+                        raise BNFParseError(
+                            f"Invalid escape in terminal {token!r}"
+                        ) from exc
+                    symbols.append(_canon(raw))
+                else:
+                    nonterminal = token[1:-1].strip()
+                    if not nonterminal:
+                        raise BNFParseError("Nonterminal names cannot be empty")
+                    symbols.append(nonterminal)
+                    referenced_nonterminals.add(nonterminal)
+                cursor = token_match.end()
 
-        if prods:
-            grammar.setdefault(current_lhs.strip(), []).extend(prods)
+            tail = alternative[cursor:]
+            if strict and tail.strip():
+                raise BNFParseError(
+                    f"Unsupported text in <{current_lhs}> alternative "
+                    f"{alternative_index}: {tail.strip()!r}"
+                )
+            if not symbols:
+                raise BNFParseError(
+                    f"Rule <{current_lhs}> alternative {alternative_index} "
+                    "contains no supported symbols"
+                )
+            productions.append(symbols)
 
+        grammar.setdefault(current_lhs, []).extend(productions)
         current_lhs = None
         current_rhs_parts = []
 
-    # Normalize newlines, then scan line-by-line
-    for raw_line in unicodeconverter(bnf).splitlines():
+    for line_number, raw_line in enumerate(unicodeconverter(bnf).splitlines(), 1):
         line = raw_line.strip()
         if not line:
             continue
-
-        # New rule starts
-        m = re.match(r"^\s*<([^>]+)>\s*::=\s*(.*)\s*$", line)
-        if m:
+        match = _RULE_RE.match(line)
+        if match:
             flush_rule()
-            current_lhs = m.group(1).strip()
-            rhs = m.group(2).strip()
+            current_lhs = match.group(1).strip()
+            if not current_lhs:
+                raise BNFParseError(f"Empty LHS on line {line_number}")
+            rhs = match.group(2).strip()
             current_rhs_parts = [rhs] if rhs else []
             continue
-
-        # Continuation line (common style: starts with | ...)
         if current_lhs is not None and line.startswith("|"):
             current_rhs_parts.append(line[1:].strip())
             continue
-
-        # Otherwise: ignore stray lines (or raise if you want strict mode)
+        if strict:
+            raise BNFParseError(
+                f"Malformed or unsupported BNF line {line_number}: {raw_line!r}"
+            )
 
     flush_rule()
+    if not grammar:
+        raise BNFParseError("The BNF contains no rules")
+
+    if strict:
+        undefined = sorted(referenced_nonterminals - set(grammar))
+        if undefined:
+            formatted = ", ".join(f"<{name}>" for name in undefined)
+            raise BNFParseError(f"Undefined nonterminal reference(s): {formatted}")
     return grammar
 
-# ----------------------------
-# 2. Sentence generator
-# ----------------------------
-def generate_sentences(grammar: Dict[str, List[List[str]]],
-                       max_depth: int = math.inf,
-                       start: str = 'sentence',
-                       limit: int | None = None) -> Generator[str, None, None]:
-    """
-    Generates all valid sentences derivable from a given grammar by following a standard BFS expansion.
-    
-    Args:
-        grammar (dict): Grammar rules returned by parse_bnf.
-        max_depth (int): Maximum depth of derivations to prevent infinite loops.
-        start (str): The starting LHS variable. Defaults to 'sentence'.
-        limit (int | None): An integer limit on the number of generated strings.
-        
-    Yields:
-        str: A generated string (composed of terminals without spaces).
-    """
-    queue: deque[tuple[list[str], int]] = deque([([start], 0)])
-    nonterms: Set[str] = set(grammar)
-    produced = 0
 
-    while queue and (limit is None or produced < limit):
-        seq, depth = queue.popleft()
+def _nullable_nonterminals(
+    grammar: Dict[str, List[List[str]]],
+) -> set[str]:
+    nullable: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for lhs, productions in grammar.items():
+            if lhs in nullable:
+                continue
+            for production in productions:
+                if all(
+                    (symbol == "") or (symbol in nullable)
+                    for symbol in production
+                ):
+                    nullable.add(lhs)
+                    changed = True
+                    break
+    return nullable
 
-        if all(tok not in nonterms for tok in seq):
-            produced += 1
-            yield INNER_PUNCT_RE.sub("", ''.join(seq)).lower()
+
+def left_recursive_nonterminals(
+    grammar: Dict[str, List[List[str]]],
+) -> set[str]:
+    """Return nonterminals participating in nullable-aware left recursion."""
+    nonterminals = set(grammar)
+    nullable = _nullable_nonterminals(grammar)
+    left_corner: dict[str, set[str]] = {nt: set() for nt in nonterminals}
+
+    for lhs, productions in grammar.items():
+        for production in productions:
+            for symbol in production:
+                if symbol in nonterminals:
+                    left_corner[lhs].add(symbol)
+                    if symbol in nullable:
+                        continue
+                break
+
+    closure = {nt: set(children) for nt, children in left_corner.items()}
+    changed = True
+    while changed:
+        changed = False
+        for nt in nonterminals:
+            expanded = set(closure[nt])
+            for child in tuple(closure[nt]):
+                expanded.update(closure.get(child, set()))
+            if expanded != closure[nt]:
+                closure[nt] = expanded
+                changed = True
+    return {nt for nt in nonterminals if nt in closure[nt]}
+
+
+def validate_no_left_recursion(
+    grammar: Dict[str, List[List[str]]],
+) -> None:
+    """Enforce the project's documented no-left-recursion assumption."""
+    offenders = sorted(left_recursive_nonterminals(grammar))
+    if offenders:
+        names = ", ".join(f"<{name}>" for name in offenders)
+        raise UnsupportedGrammarError(
+            "Left recursion is unsupported by the top-down parse-tree parser: "
+            f"{names}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Sentence generation
+# ---------------------------------------------------------------------------
+
+
+def generate_sentences(
+    grammar: Dict[str, List[List[str]]],
+    max_depth: int = math.inf,
+    start: str = "sentence",
+    limit: int | None = None,
+) -> Generator[str, None, None]:
+    """Generate unique terminal strings by bounded breadth-first expansion."""
+    if start not in grammar:
+        raise BNFError(f"Unknown start symbol: <{start}>")
+
+    queue: deque[tuple[tuple[str, ...], int]] = deque([((start,), 0)])
+    nonterminals = set(grammar)
+    seen_forms: set[tuple[str, ...]] = set()
+    produced_strings: set[str] = set()
+
+    while queue and (limit is None or len(produced_strings) < limit):
+        sequence, depth = queue.popleft()
+        if sequence in seen_forms:
             continue
+        seen_forms.add(sequence)
 
+        position = next(
+            (i for i, symbol in enumerate(sequence) if symbol in nonterminals),
+            None,
+        )
+        if position is None:
+            sentence = norm("".join(sequence))
+            if sentence not in produced_strings:
+                produced_strings.add(sentence)
+                yield sentence
+            continue
         if depth >= max_depth:
             continue
 
-        for i, sym in enumerate(seq):
-            if sym in nonterms:
-                for prod in grammar[sym]:
-                    queue.append((seq[:i] + prod + seq[i + 1:], depth + 1))
-                break
+        symbol = sequence[position]
+        for production in grammar[symbol]:
+            queue.append(
+                (
+                    sequence[:position]
+                    + tuple(production)
+                    + sequence[position + 1 :],
+                    depth + 1,
+                )
+            )
 
-# ----------------------------
-# 3. Membership test
-# ----------------------------
-def in_language(sentence: str,
-                grammar: Dict[str, List[List[str]]],
-                start: str = 'sentence') -> bool:
+
+# ---------------------------------------------------------------------------
+# Parse trees and membership
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ParseTree:
+    """One normalized parse tree.
+
+    ``start`` and ``end`` are character offsets in ``norm(sentence)``.
+    Nonterminal nodes have ``is_terminal=False`` and a production index.
+    Terminal leaves have ``is_terminal=True`` and no production index.
     """
-    Checks if a given sentence can be successfully parsed according to the grammar rules.
-    It canonicalizes the input string and ignores spaces during parsing via an Earley-style memoized subset search.
-    
-    Args:
-        sentence (str): The input string to verify.
-        grammar (dict): Parsed BNF dictionary.
-        start (str): Initial non-terminal from which to start generation.
-        
-    Returns:
-        bool: True if the string is perfectly generated by the grammar rules, False otherwise.
+
+    symbol: str
+    start: int
+    end: int
+    children: tuple["ParseTree", ...] = ()
+    production_index: int | None = None
+    is_terminal: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "start": self.start,
+            "end": self.end,
+            "production_index": self.production_index,
+            "is_terminal": self.is_terminal,
+            "children": [child.to_dict() for child in self.children],
+        }
+
+    def bracketed(self) -> str:
+        """Return a compact bracketed representation for reports."""
+        if self.is_terminal:
+            return repr(self.symbol)
+        if not self.children:
+            return f"({self.symbol} ε)"
+        return f"({self.symbol} {' '.join(c.bracketed() for c in self.children)})"
+
+
+def parse_trees(
+    sentence: str,
+    grammar: Dict[str, List[List[str]]],
+    start: str = "sentence",
+    *,
+    max_trees: int = 32,
+) -> list[ParseTree]:
+    """Parse a sentence and return up to ``max_trees`` complete parse trees.
+
+    The parser is memoized and top-down. It relies on the project's explicit
+    no-left-recursion assumption. Ambiguity is bounded *per end position* for
+    intermediate results, rather than globally; this avoids losing a complete
+    parse merely because earlier alternatives matched a strict prefix.
     """
-    sent = norm(sentence)
-    n = len(sent)
-    nonterms = set(grammar)
+    if max_trees < 1:
+        raise ValueError("max_trees must be at least 1")
+    if start not in grammar:
+        raise BNFError(f"Unknown start symbol: <{start}>")
+    validate_no_left_recursion(grammar)
+
+    normalized = norm(sentence)
+    length = len(normalized)
+    nonterminals = set(grammar)
+    active: set[tuple[str, int]] = set()
+
+    def append_bounded_by_end(
+        collection: list[tuple[int, Any]],
+        item: tuple[int, Any],
+    ) -> None:
+        end_position = item[0]
+        if sum(1 for existing_end, _ in collection if existing_end == end_position) < max_trees:
+            collection.append(item)
 
     @lru_cache(maxsize=None)
-    def match(sym: str, pos: int) -> Set[int]:
-        if pos > n:
-            return set()
+    def parse_symbol(symbol: str, position: int) -> tuple[tuple[int, ParseTree], ...]:
+        if position > length:
+            return ()
+        if symbol not in nonterminals:
+            if normalized.startswith(symbol, position):
+                end_position = position + len(symbol)
+                return ((
+                    end_position,
+                    ParseTree(symbol, position, end_position, is_terminal=True),
+                ),)
+            return ()
 
-        if sym not in nonterms:                # terminal
-            return {pos + len(sym)} if sent.startswith(sym, pos) else set()
+        key = (symbol, position)
+        if key in active:
+            # A same-symbol, same-position re-entry makes no input progress.
+            # Left recursion is rejected up front; nullable recursive cycles are
+            # pruned here to guarantee termination.
+            return ()
 
-        reachable: Set[int] = set()
-        for prod in grammar[sym]:
-            positions = {pos}
-            for rhs in prod:
-                nxt: Set[int] = set()
-                for p in positions:
-                    nxt.update(match(rhs, p))
-                positions = nxt
-                if not positions:
-                    break
-            reachable.update(positions)
-        return reachable
+        active.add(key)
+        results: list[tuple[int, ParseTree]] = []
+        signatures: set[tuple[Any, ...]] = set()
+        try:
+            for production_index, production in enumerate(grammar[symbol]):
+                states: list[tuple[int, tuple[ParseTree, ...]]] = [(position, ())]
+                for rhs_symbol in production:
+                    next_states: list[tuple[int, tuple[ParseTree, ...]]] = []
+                    state_signatures: set[tuple[int, tuple[str, ...]]] = set()
+                    for current_position, children in states:
+                        for end_position, child_tree in parse_symbol(
+                            rhs_symbol, current_position
+                        ):
+                            new_children = children + (child_tree,)
+                            state_signature = (
+                                end_position,
+                                tuple(child.bracketed() for child in new_children),
+                            )
+                            if state_signature in state_signatures:
+                                continue
+                            state_signatures.add(state_signature)
+                            append_bounded_by_end(
+                                next_states, (end_position, new_children)
+                            )
+                    states = next_states
+                    if not states:
+                        break
 
-    return n in match(start, 0)
+                for end_position, children in states:
+                    tree = ParseTree(
+                        symbol=symbol,
+                        start=position,
+                        end=end_position,
+                        children=children,
+                        production_index=production_index,
+                        is_terminal=False,
+                    )
+                    signature = (
+                        end_position,
+                        production_index,
+                        tuple(child.bracketed() for child in children),
+                    )
+                    if signature in signatures:
+                        continue
+                    signatures.add(signature)
+                    append_bounded_by_end(results, (end_position, tree))
+        finally:
+            active.remove(key)
+        return tuple(results)
 
-# ----------------------------
-# 4. Checker function
-# ----------------------------
+    complete = [tree for end_position, tree in parse_symbol(start, 0) if end_position == length]
+    return complete[:max_trees]
+
+
+def in_language(
+    sentence: str,
+    grammar: Dict[str, List[List[str]]],
+    start: str = "sentence",
+) -> bool:
+    """Return whether ``sentence`` belongs to the normalized grammar language.
+
+    Recognition uses endpoint sets rather than a one-tree parse request. This
+    prevents ambiguity limits or prefix-matching alternatives from causing a
+    false rejection.
+    """
+    if start not in grammar:
+        raise BNFError(f"Unknown start symbol: <{start}>")
+    validate_no_left_recursion(grammar)
+    normalized = norm(sentence)
+    length = len(normalized)
+    nonterminals = set(grammar)
+    active: set[tuple[str, int]] = set()
+
+    @lru_cache(maxsize=None)
+    def match(symbol: str, position: int) -> frozenset[int]:
+        if position > length:
+            return frozenset()
+        if symbol not in nonterminals:
+            if normalized.startswith(symbol, position):
+                return frozenset({position + len(symbol)})
+            return frozenset()
+
+        key = (symbol, position)
+        if key in active:
+            return frozenset()
+        active.add(key)
+        reachable: set[int] = set()
+        try:
+            for production in grammar[symbol]:
+                positions: set[int] = {position}
+                for rhs_symbol in production:
+                    next_positions: set[int] = set()
+                    for current_position in positions:
+                        next_positions.update(match(rhs_symbol, current_position))
+                    positions = next_positions
+                    if not positions:
+                        break
+                reachable.update(positions)
+        finally:
+            active.remove(key)
+        return frozenset(reachable)
+
+    return length in match(start, 0)
+
+
+# ---------------------------------------------------------------------------
+# Existing verifier-facing convenience functions
+# ---------------------------------------------------------------------------
+
+
 def check_sentences(
     tests: List[str],
     grammar: Dict[str, List[List[str]]],
@@ -315,21 +607,8 @@ def check_sentences(
     verbose: bool = False,
     return_results: bool = True,
 ) -> Dict[str, bool] | None:
-    """
-    Performs membership checks over a list of sentences against the BNF grammar, fully handling variants logic.
-    
-    Args:
-        tests (List[str]): List of sentences to verify.
-        grammar (dict): A dictionary representation of the BNF grammar rules.
-        start (str): Start symbol. Default is 'sentence'.
-        verbose (bool): Whether to print status information onto standard out.
-        return_results (bool): Whether to return the test status results.
-        
-    Returns:
-        Dict[str, bool] | None: A dictionary associating each original sentence to a boolean, which reflects whether it's valid under the grammar or not.
-    """
-    results = {}
-
+    """Run membership checks over puzzle examples and parenthetical variants."""
+    results: dict[str, bool] = {}
     for original in tests:
         variants = expand_parenthetical_alternations(str(original))
         variants = [normalize_example_for_bnf(v) for v in variants]
@@ -337,12 +616,9 @@ def check_sentences(
         results[original] = ok
         if verbose:
             print(f"'{original}':", "✓ yes" if ok else "✗ no")
-
     return results if return_results else None
 
-# ----------------------------
-# 5. BNF Verifier function
-# ----------------------------
+
 def bnf_verifier(
     examples: List[str],
     bnf_text: str,
@@ -350,24 +626,16 @@ def bnf_verifier(
     *,
     verbose: bool = False,
 ) -> Dict[str, Any]:
-    """
-    Verifies a list of foreign examples against a given BNF text.
-    
-    Args:
-        examples (List[str]): List of sentences or words to verify.
-        bnf_text (str): The BNF grammar definition as a string.
-        start (str): Start symbol. Default is 'sentence'.
-        verbose (bool): Whether to print status information onto standard out.
-        
-    Returns:
-        Dict[str, Any]: A dictionary containing parsing status, coverage, and per-example validation results.
-    """
+    """Verify examples against BNF text and return a structured summary."""
     try:
         grammar = parse_bnf(bnf_text)
-    except Exception as e:
+        if start not in grammar:
+            raise BNFError(f"Unknown start symbol: <{start}>")
+        validate_no_left_recursion(grammar)
+    except Exception as exc:
         return {
             "parse_ok": False,
-            "parse_error": repr(e),
+            "parse_error": f"{type(exc).__name__}: {exc}",
             "n": len(examples),
             "n_ok": 0,
             "coverage": 0.0,
@@ -376,26 +644,14 @@ def bnf_verifier(
         }
 
     try:
-        results = check_sentences(examples, grammar, start, verbose=verbose, return_results=True) or {}
-    except RecursionError as e:
+        results = check_sentences(
+            examples, grammar, start, verbose=verbose, return_results=True
+        ) or {}
+    except Exception as exc:
         return {
             "parse_ok": True,
             "parse_error": None,
-            "verifier_error": (
-                "RecursionError: the grammar contains a cycle or is too deeply "
-                f"recursive to evaluate. Simplify or remove circular rules. ({e})"
-            ),
-            "n": len(examples),
-            "n_ok": 0,
-            "coverage": 0.0,
-            "results": {},
-            "unmatched": list(examples),
-        }
-    except Exception as e:
-        return {
-            "parse_ok": True,
-            "parse_error": None,
-            "verifier_error": f"{type(e).__name__}: {e}",
+            "verifier_error": f"{type(exc).__name__}: {exc}",
             "n": len(examples),
             "n_ok": 0,
             "coverage": 0.0,
@@ -403,18 +659,16 @@ def bnf_verifier(
             "unmatched": list(examples),
         }
 
-    unmatched = [t for t, ok in results.items() if not ok]
+    unmatched = [text for text, ok in results.items() if not ok]
     n = len(examples)
     n_ok = n - len(unmatched)
-    coverage = (n_ok / n) if n > 0 else 0.0
-
     return {
         "parse_ok": True,
         "parse_error": None,
         "verifier_error": None,
         "n": n,
         "n_ok": n_ok,
-        "coverage": coverage,
+        "coverage": (n_ok / n) if n else 0.0,
         "results": results,
         "unmatched": unmatched,
     }
