@@ -563,3 +563,170 @@ For each puzzle and candidate BNF:
 10. State explicitly that no found counterexample is not a proof of equivalence.
 
 This separation keeps language coverage, structural analysis, and nonterminal correspondence conceptually distinct and suitable for a research-paper evaluation section.
+
+## 14. Paper-style visualizations
+
+The JSON output is intended for machine-readable experiment logging. For human inspection and publication, the package also generates figures analogous to the main plots in the comparison paper.
+
+The plotting implementation is in `visualization.py`. It consumes the full dictionary returned by `compare_grammars()`, so plotting is separated from grammar generation and parsing. This allows figures to be regenerated from stored results without rerunning the experiment.
+
+### Command-line usage
+
+The shortest command that compares the grammars and generates every figure is:
+
+```bash
+python run_comparison.py \
+  --ref-file golden.bnf \
+  --cand-file candidate.bnf \
+  --output result.json \
+  --plots \
+  --pretty
+```
+
+Because `--output result.json` is present, the figures are written automatically to `result_plots/`. Without `--output`, the default directory is `comparison_plots/`.
+
+To choose the directory explicitly:
+
+```bash
+python run_comparison.py \
+  --ref-file golden.bnf \
+  --cand-file candidate.bnf \
+  --output result.json \
+  --plots-dir figures \
+  --plot-format png \
+  --ref-label "Golden BNF" \
+  --cand-label "Generated BNF" \
+  --pretty
+```
+
+The command writes:
+
+```text
+figures/
+├── test_set_sizes.png
+├── acceptance_matrix.png
+├── nonterminal_acceptance_heatmap.png
+├── parse_tree_metrics.png
+├── counterexample_counts.png
+├── PLOT_GUIDE.md
+└── plot_manifest.json
+```
+
+Generate only selected figures by repeating `--plot`:
+
+```bash
+python run_comparison.py \
+  --ref-file golden.bnf \
+  --cand-file candidate.bnf \
+  --plots-dir figures \
+  --plot acceptance \
+  --plot nonterminals \
+  --plot parse-trees
+```
+
+Available names are `test-set-sizes`, `acceptance`, `nonterminals`, `parse-trees`, and `counterexamples`. `--plot all` is equivalent to `--plots`.
+
+Figures can also be regenerated from a previously saved full result without rerunning grammar generation or parsing:
+
+```bash
+python run_comparison.py \
+  --result-file result.json \
+  --plots-dir regenerated_figures \
+  --plot-format pdf
+```
+
+Use `--plot-format pdf` or `--plot-format svg` for vector figures in a research paper. Use PNG for convenient GitHub previews. `--plot-dpi` controls raster resolution and defaults to 200. `--no-plot-guide` disables the Markdown guide, and `--no-heatmap-annotations` removes numeric labels from dense heatmaps.
+
+### Python usage
+
+```python
+from cfg_comparison import compare_grammars
+from visualization import generate_comparison_plots
+
+result = compare_grammars(golden_bnf, candidate_bnf)
+paths = generate_comparison_plots(
+    result,
+    "figures",
+    reference_label="Golden BNF",
+    candidate_label="Generated BNF",
+    file_format="pdf",
+)
+```
+
+### Figure 1: systematic test-set sizes
+
+This grouped bar chart is analogous to Figure 5 of the paper.
+
+- The x-axis contains TC, NC, PC, BC, and CDBC.
+- The y-axis is the number of unique witnesses generated for each criterion.
+- Separate bars are shown for the reference and candidate grammar.
+- CDBC remains the primary systematic criterion. The other bars are diagnostic and are not pooled into the primary score.
+
+A larger bar does **not** mean the grammar is better or worse. It means more short witnesses were required to exercise the relevant grammatical structure.
+
+### Figure 2: 2 by 2 acceptance panel
+
+This is the two-grammar analogue of Figure 6 of the paper. Each panel title has the form:
+
+```text
+generator grammar -> parser grammar
+```
+
+The four panels mean:
+
+```text
+Reference -> Reference    source self-consistency
+Reference -> Candidate    candidate completeness
+Candidate -> Reference    candidate correctness
+Candidate -> Candidate    source self-consistency
+```
+
+Each point is an acceptance rate for one coverage criterion. The outlined diamond marks CDBC, the primary result. The diagonal self-consistency panels should normally be 100 percent. A lower off-diagonal point indicates a language disagreement exposed by that criterion.
+
+### Figure 3: nonterminal acceptance heatmap
+
+This is analogous to the acceptance matrix in Figure 7 of the paper.
+
+- Each row is a reference nonterminal.
+- Each column is a candidate nonterminal.
+- A cell gives the percentage of CDBC witnesses rooted at the reference nonterminal that are accepted when the candidate nonterminal is used as the candidate start symbol.
+- A value near 100 percent means the candidate category accepts almost all examples generated for the reference category.
+- Outlined cells are the final one-to-one matches selected by the matching heuristic.
+
+The heatmap is diagnostic. A high value can occur because one candidate nonterminal is too permissive, so the selected matches and surrounding row/column pattern should be inspected together.
+
+### Figure 4: parse-tree agreement
+
+This figure is an extension beyond the original paper. It reports:
+
+- analysis coverage;
+- unlabeled constituent micro F1;
+- mapped labeled constituent micro F1;
+- exact unlabeled tree rate;
+- exact mapped labeled tree rate.
+
+Analysis coverage is essential for interpretation. A candidate can obtain high tree F1 on a small subset while rejecting many reference witnesses. Therefore, tree agreement must always be reported together with language-level completeness and analysis coverage.
+
+### Figure 5: counterexample counts
+
+This chart reports:
+
+- undergeneration witnesses: generated by the reference and rejected by the candidate;
+- overgeneration witnesses: generated by the candidate and rejected by the reference;
+- reference and candidate source self-rejections.
+
+Self-rejections indicate an implementation, normalization, or unsupported-grammar problem. They are not treated as evidence that the two languages differ.
+
+### Plotting assumptions and design choices
+
+- Figures are derived from the full `compare_grammars()` result.
+- Percentages are multiplied by 100 only for display; stored JSON rates remain in the range 0 to 1.
+- No combined equivalence scalar is plotted.
+- CDBC is visually distinguished by marker shape rather than by changing the definition or weighting of the score.
+- The 2 by 2 panel preserves the directionality of completeness and correctness.
+- The nonterminal matrix uses the same CDBC witness sets as the matching algorithm.
+- For large nonterminal matrices, only row-maximum nonzero cells are annotated to avoid unreadable text; all values remain available through the color scale and JSON matrix.
+- Matplotlib uses a noninteractive backend so plots can be generated in CI, containers, and remote servers.
+- `PLOT_GUIDE.md` is generated next to the images and embeds them with plain GitHub-compatible Markdown.
+
+These figures summarize generated evidence. They do not convert the test-based method into a proof of CFG equivalence.

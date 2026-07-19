@@ -17,6 +17,7 @@ parsing or generation.
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping
@@ -28,6 +29,13 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
 CRITERIA_ORDER = ("TC", "NC", "PC", "BC", "CDBC")
+PLOT_ORDER = (
+    "test_set_sizes",
+    "acceptance_matrix",
+    "nonterminal_heatmap",
+    "parse_tree_metrics",
+    "counterexample_counts",
+)
 
 
 class PlotDataError(ValueError):
@@ -384,47 +392,46 @@ def _write_plot_guide(
     reference_label: str,
     candidate_label: str,
 ) -> Path:
+    """Write a GitHub-readable guide for the plots that were generated."""
     guide = output_dir / "PLOT_GUIDE.md"
     relative = {name: path.name for name, path in paths.items()}
-    text = f"""# BNF comparison plots
 
-These figures compare **{reference_label}** with **{candidate_label}**.
+    sections: dict[str, str] = {
+        "test_set_sizes": f"""## Systematic test-set sizes
 
-## 1. Systematic test-set sizes
-
-![Systematic test-set sizes]({relative['test_set_sizes']})
+![Systematic test-set sizes]({relative.get('test_set_sizes', '')})
 
 - The x-axis lists TC, NC, PC, BC, and CDBC.
 - The y-axis is the number of unique generated witnesses.
 - CDBC is the primary systematic test set. The other criteria are diagnostic.
-- A larger bar does not mean a better grammar; it means the grammar requires more witnesses to exercise its structure.
+- A larger bar does not mean a better grammar; it means that more witnesses were needed to exercise its structure.
+""",
+        "acceptance_matrix": f"""## Grammar-to-parser acceptance panel
 
-## 2. Grammar-to-parser acceptance panel
+![Acceptance panel]({relative.get('acceptance_matrix', '')})
 
-![Acceptance panel]({relative['acceptance_matrix']})
+Read each title as **generator -> parser**:
 
-Read each title as **generator → parser**:
+- `{reference_label} -> {reference_label}`: reference self-consistency.
+- `{reference_label} -> {candidate_label}`: candidate completeness.
+- `{candidate_label} -> {reference_label}`: candidate correctness.
+- `{candidate_label} -> {candidate_label}`: candidate self-consistency.
 
-- `{reference_label} → {reference_label}`: reference self-consistency.
-- `{reference_label} → {candidate_label}`: candidate completeness.
-- `{candidate_label} → {reference_label}`: candidate correctness.
-- `{candidate_label} → {candidate_label}`: candidate self-consistency.
+The outlined diamond is CDBC, the primary result. A point at 100 means every generated witness for that criterion was accepted. The diagonal panels should normally be 100.
+""",
+        "nonterminal_heatmap": f"""## Nonterminal acceptance matrix
 
-The outlined diamond is CDBC, the primary result. A point at 100 means every generated witness for that criterion was accepted. Lower values identify disagreement. The diagonal panels should normally be 100.
+![Nonterminal matrix]({relative.get('nonterminal_heatmap', '')})
 
-## 3. Nonterminal acceptance matrix
-
-![Nonterminal matrix]({relative['nonterminal_heatmap']})
-
-- Rows are reference nonterminals.
-- Columns are candidate nonterminals.
+- Rows are {reference_label} nonterminals.
+- Columns are {candidate_label} nonterminals.
 - A cell is the percentage of CDBC witnesses generated from the row nonterminal that are accepted when the column nonterminal is used as the candidate start symbol.
 - High isolated cells suggest corresponding grammatical categories.
 - Outlined cells are the final one-to-one matches selected by the matching heuristic.
+""",
+        "parse_tree_metrics": f"""## Parse-tree agreement
 
-## 4. Parse-tree agreement
-
-![Parse-tree metrics]({relative['parse_tree_metrics']})
+![Parse-tree metrics]({relative.get('parse_tree_metrics', '')})
 
 - Analysis coverage: fraction of reference CDBC witnesses accepted and parsed by both grammars.
 - Unlabeled constituent F1: agreement about constituent boundaries, ignoring labels.
@@ -432,21 +439,82 @@ The outlined diamond is CDBC, the primary result. A point at 100 means every gen
 - Exact rates: fraction of analyzed witnesses with fully identical constituent multisets.
 
 Interpret F1 together with analysis coverage. High F1 on low coverage does not indicate good overall performance.
+""",
+        "counterexample_counts": f"""## Counterexample counts
 
-## 5. Counterexample counts
-
-![Counterexample counts]({relative['counterexample_counts']})
+![Counterexample counts]({relative.get('counterexample_counts', '')})
 
 - Undergeneration: reference CDBC witnesses rejected by the candidate.
 - Overgeneration: candidate CDBC witnesses rejected by the reference.
 - Self-rejections indicate implementation or normalization inconsistency and are not grammar-difference evidence.
+""",
+    }
 
-## Scope
-
-These plots summarize generated tests over the configured normalized surface language. No counterexample found is not a proof that the context-free grammars are equivalent.
-"""
-    guide.write_text(text, encoding="utf-8")
+    body = [
+        "# BNF comparison plots",
+        "",
+        f"These figures compare **{reference_label}** with **{candidate_label}**.",
+        "",
+    ]
+    for key in PLOT_ORDER:
+        if key in paths:
+            body.append(sections[key].rstrip())
+            body.append("")
+    body.extend(
+        [
+            "## Scope",
+            "",
+            "These plots summarize generated tests over the configured normalized surface language. No counterexample found is not a proof that the context-free grammars are equivalent.",
+            "",
+        ]
+    )
+    guide.write_text("\n".join(body), encoding="utf-8")
     return guide
+
+
+def _normalize_plot_selection(selected_plots: Iterable[str] | None) -> tuple[str, ...]:
+    if selected_plots is None:
+        return PLOT_ORDER
+    requested = set(selected_plots)
+    unknown = sorted(requested - set(PLOT_ORDER))
+    if unknown:
+        raise ValueError(
+            "Unknown plot name(s): " + ", ".join(unknown) + ". Valid names: "
+            + ", ".join(PLOT_ORDER)
+        )
+    if not requested:
+        raise ValueError("selected_plots cannot be empty")
+    return tuple(name for name in PLOT_ORDER if name in requested)
+
+
+def _write_plot_manifest(
+    output_dir: Path,
+    paths: Mapping[str, Path],
+    *,
+    reference_label: str,
+    candidate_label: str,
+    file_format: str,
+    dpi: int,
+    guide_path: Path | None,
+) -> Path:
+    """Write machine-readable figure metadata for reproducibility."""
+    manifest_path = output_dir / "plot_manifest.json"
+    manifest = {
+        "schema_version": 1,
+        "reference_label": reference_label,
+        "candidate_label": candidate_label,
+        "file_format": file_format,
+        "dpi": dpi,
+        "plots": {name: path.name for name, path in paths.items()},
+        "plot_guide": guide_path.name if guide_path is not None else None,
+        "primary_systematic_criterion": "CDBC",
+        "rate_storage": "fractions in JSON; percentages in figures",
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return manifest_path
 
 
 def generate_comparison_plots(
@@ -457,72 +525,113 @@ def generate_comparison_plots(
     candidate_label: str = "Candidate",
     file_format: str = "png",
     dpi: int = 200,
+    selected_plots: Iterable[str] | None = None,
+    write_guide: bool = True,
+    annotate_heatmap: bool = True,
 ) -> Dict[str, str]:
-    """Generate all paper-style comparison plots and a Markdown guide.
+    """Generate selected paper-style comparison plots.
 
     Parameters
     ----------
     result:
         Full dictionary returned by ``compare_grammars``.
     output_dir:
-        Directory in which plot files are written.
+        Directory in which figure files are written.
     file_format:
         ``png``, ``pdf``, or ``svg``. Vector formats are recommended for paper
         figures; PNG is convenient for GitHub previews.
     dpi:
         Raster resolution used by Matplotlib. Relevant mainly for PNG.
+    selected_plots:
+        Iterable containing any of ``PLOT_ORDER``. ``None`` generates all.
+    write_guide:
+        Write a GitHub-readable ``PLOT_GUIDE.md`` beside the figures.
+    annotate_heatmap:
+        Draw numeric percentages in the nonterminal heatmap where legible.
+
+    Returns
+    -------
+    dict[str, str]
+        Paths to generated figures, the optional guide, and a JSON manifest.
     """
     normalized_format = file_format.lower().lstrip(".")
     if normalized_format not in {"png", "pdf", "svg"}:
         raise ValueError("file_format must be one of: png, pdf, svg")
+    if dpi <= 0:
+        raise ValueError("dpi must be positive")
+
+    selection = _normalize_plot_selection(selected_plots)
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
 
-    paths: dict[str, Path] = {
-        "test_set_sizes": plot_test_set_sizes(
+    paths: dict[str, Path] = {}
+    if "test_set_sizes" in selection:
+        paths["test_set_sizes"] = plot_test_set_sizes(
             result,
             directory / f"test_set_sizes.{normalized_format}",
             reference_label=reference_label,
             candidate_label=candidate_label,
             dpi=dpi,
-        ),
-        "acceptance_matrix": plot_acceptance_matrix(
+        )
+    if "acceptance_matrix" in selection:
+        paths["acceptance_matrix"] = plot_acceptance_matrix(
             result,
             directory / f"acceptance_matrix.{normalized_format}",
             reference_label=reference_label,
             candidate_label=candidate_label,
             dpi=dpi,
-        ),
-        "nonterminal_heatmap": plot_nonterminal_acceptance_heatmap(
+        )
+    if "nonterminal_heatmap" in selection:
+        paths["nonterminal_heatmap"] = plot_nonterminal_acceptance_heatmap(
             result,
             directory / f"nonterminal_acceptance_heatmap.{normalized_format}",
+            reference_label=f"{reference_label} nonterminal",
+            candidate_label=f"{candidate_label} nonterminal",
+            annotate=annotate_heatmap,
             dpi=dpi,
-        ),
-        "parse_tree_metrics": plot_parse_tree_metrics(
+        )
+    if "parse_tree_metrics" in selection:
+        paths["parse_tree_metrics"] = plot_parse_tree_metrics(
             result,
             directory / f"parse_tree_metrics.{normalized_format}",
             dpi=dpi,
-        ),
-        "counterexample_counts": plot_counterexample_counts(
+        )
+    if "counterexample_counts" in selection:
+        paths["counterexample_counts"] = plot_counterexample_counts(
             result,
             directory / f"counterexample_counts.{normalized_format}",
             dpi=dpi,
-        ),
-    }
-    guide_path = _write_plot_guide(
+        )
+
+    guide_path = None
+    if write_guide:
+        guide_path = _write_plot_guide(
+            directory,
+            paths,
+            reference_label=reference_label,
+            candidate_label=candidate_label,
+        )
+
+    manifest_path = _write_plot_manifest(
         directory,
         paths,
         reference_label=reference_label,
         candidate_label=candidate_label,
+        file_format=normalized_format,
+        dpi=dpi,
+        guide_path=guide_path,
     )
-    return {
-        **{name: str(path) for name, path in paths.items()},
-        "plot_guide": str(guide_path),
-    }
+
+    output = {name: str(path) for name, path in paths.items()}
+    if guide_path is not None:
+        output["plot_guide"] = str(guide_path)
+    output["plot_manifest"] = str(manifest_path)
+    return output
 
 
 __all__ = [
     "CRITERIA_ORDER",
+    "PLOT_ORDER",
     "PlotDataError",
     "plot_test_set_sizes",
     "plot_acceptance_matrix",

@@ -3,7 +3,12 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from cfg_comparison import (
     Grammar,
@@ -19,6 +24,14 @@ from cfg_comparison import (
     match_nonterminals,
     shortest_completion,
     symmetric_compare,
+)
+from visualization import (
+    generate_comparison_plots,
+    plot_acceptance_matrix,
+    plot_counterexample_counts,
+    plot_nonterminal_acceptance_heatmap,
+    plot_parse_tree_metrics,
+    plot_test_set_sizes,
 )
 from verifier import (
     BNFError,
@@ -353,6 +366,148 @@ class TestFullComparison(unittest.TestCase):
         self.assertEqual(
             result["summary"]["mapped_labeled_constituent_micro_f1"], 1.0
         )
+
+
+class TestVisualizations(unittest.TestCase):
+    def setUp(self):
+        self.result = compare_grammars(SIMPLE_BNF, MODIFIED_BNF)
+
+    def test_individual_plot_functions_create_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            paths = [
+                plot_test_set_sizes(self.result, output / "sizes.png"),
+                plot_acceptance_matrix(self.result, output / "acceptance.png"),
+                plot_nonterminal_acceptance_heatmap(
+                    self.result, output / "nonterminals.png"
+                ),
+                plot_parse_tree_metrics(self.result, output / "trees.png"),
+                plot_counterexample_counts(self.result, output / "counts.png"),
+            ]
+            for path in paths:
+                self.assertTrue(path.exists())
+                self.assertGreater(path.stat().st_size, 0)
+
+    def test_generate_comparison_plots_writes_guide(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generate_comparison_plots(
+                self.result,
+                directory,
+                reference_label="Gold",
+                candidate_label="Candidate",
+                file_format="svg",
+            )
+            expected = {
+                "test_set_sizes",
+                "acceptance_matrix",
+                "nonterminal_heatmap",
+                "parse_tree_metrics",
+                "counterexample_counts",
+                "plot_guide",
+                "plot_manifest",
+            }
+            self.assertEqual(set(paths), expected)
+            for path in paths.values():
+                self.assertTrue(Path(path).exists())
+            guide = Path(paths["plot_guide"]).read_text(encoding="utf-8")
+            self.assertIn("Gold", guide)
+            self.assertIn("Candidate", guide)
+            self.assertIn("acceptance_matrix.svg", guide)
+
+
+    def test_generate_selected_plots_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generate_comparison_plots(
+                self.result,
+                directory,
+                selected_plots=["acceptance_matrix", "counterexample_counts"],
+                write_guide=False,
+            )
+            self.assertEqual(
+                set(paths),
+                {"acceptance_matrix", "counterexample_counts", "plot_manifest"},
+            )
+            self.assertFalse((Path(directory) / "test_set_sizes.png").exists())
+            manifest = json.loads(
+                Path(paths["plot_manifest"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                set(manifest["plots"]),
+                {"acceptance_matrix", "counterexample_counts"},
+            )
+
+    def test_run_comparison_cli_generates_plots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ref_path = root / "gold.bnf"
+            cand_path = root / "candidate.bnf"
+            result_path = root / "result.json"
+            plots_dir = root / "figures"
+            ref_path.write_text(SIMPLE_BNF, encoding="utf-8")
+            cand_path.write_text(MODIFIED_BNF, encoding="utf-8")
+
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("run_comparison.py")),
+                    "--ref-file",
+                    str(ref_path),
+                    "--cand-file",
+                    str(cand_path),
+                    "--output",
+                    str(result_path),
+                    "--plots-dir",
+                    str(plots_dir),
+                    "--plot",
+                    "acceptance",
+                    "--plot",
+                    "parse-trees",
+                    "--pretty",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(payload["plots"]),
+                {"acceptance_matrix", "parse_tree_metrics", "plot_guide", "plot_manifest"},
+            )
+            for output_path in payload["plots"].values():
+                self.assertTrue(Path(output_path).exists())
+
+    def test_run_comparison_cli_regenerates_plots_from_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result_path = root / "saved.json"
+            result_path.write_text(
+                json.dumps(self.result, ensure_ascii=False), encoding="utf-8"
+            )
+            plots_dir = root / "regenerated"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("run_comparison.py")),
+                    "--result-file",
+                    str(result_path),
+                    "--plots-dir",
+                    str(plots_dir),
+                    "--plot",
+                    "counterexamples",
+                    "--no-plot-guide",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            stdout_payload = json.loads(completed.stdout)
+            self.assertEqual(
+                set(stdout_payload["plots"]),
+                {"counterexample_counts", "plot_manifest"},
+            )
+            self.assertTrue((plots_dir / "counterexample_counts.png").exists())
 
 
 if __name__ == "__main__":
