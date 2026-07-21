@@ -4,6 +4,242 @@ This repository compares two context-free grammars intended to describe the same
 
 The implementation is based on the methodology in Fischer, Lämmel, and Zaytsev, *Comparison of Context-free Grammars Based on Parsing Generated Test Data*. Because equivalence of arbitrary context-free grammars is undecidable, the framework does not claim to prove equivalence. It systematically generates diagnostic strings and searches for evidence of nonequivalence.
 
+## Quick start
+
+### Requirements
+
+```bash
+pip install matplotlib   # only needed for visualization
+```
+
+### Command-line interface
+
+**Full comparison with plots (recommended)**
+
+```bash
+python run_comparison.py \
+  --ref-file golden.bnf \
+  --cand-file candidate.bnf \
+  --output result.json \
+  --plots \
+  --pretty
+```
+
+This runs the complete pipeline (language comparison, nonterminal matching, parse-tree analysis) and writes all paper-style figures to `result_plots/`.
+
+**Inline grammars**
+
+```bash
+python run_comparison.py \
+  --ref '<sentence> ::= "a" | "b"' \
+  --cand '<sentence> ::= "a"' \
+  --mode full \
+  --pretty
+```
+
+**Grammar files with custom options**
+
+```bash
+python run_comparison.py \
+  --ref-file golden.bnf \
+  --cand-file candidate.bnf \
+  --mode full \
+  --max-parse-trees 32 \
+  --output comparison.json \
+  --pretty
+```
+
+**Available modes**
+
+| Mode | Description |
+|------|-------------|
+| `full` | Language, nonterminal, and parse-tree comparison (default) |
+| `asymmetric` | Completeness and correctness relative to the reference |
+| `symmetric` | Both language directions |
+| `match` | Nonterminal acceptance matrix and matches |
+| `trees` | Parse-tree comparison only |
+
+CLI failures return a structured JSON error on stderr and exit status 2.
+
+### Python API
+
+**Full comparison**
+
+```python
+from cfg_comparison import compare_grammars
+
+result = compare_grammars(
+    reference_bnf,
+    candidate_bnf,
+    start="sentence",
+    max_trees_per_sentence=32,
+)
+```
+
+Top-level output keys:
+
+```text
+comparison
+parse_tree_comparison
+nonterminal_matching
+metrics
+summary
+assumptions
+```
+
+**Asymmetric reference evaluation**
+
+```python
+from cfg_comparison import asymmetric_compare
+
+result = asymmetric_compare(reference_bnf, candidate_bnf)
+
+completeness = result["completeness"]["primary_rate"]
+correctness = result["correctness"]["primary_rate"]
+```
+
+**Symmetric language comparison**
+
+```python
+from cfg_comparison import symmetric_compare
+
+result = symmetric_compare(grammar_a, grammar_b)
+```
+
+The result has `a_to_b` and `b_to_a` sections and no combined scalar.
+
+**Parse-tree comparison only**
+
+```python
+from cfg_comparison import compare_parse_trees
+
+result = compare_parse_trees(
+    reference_bnf,
+    candidate_bnf,
+    max_trees_per_sentence=32,
+)
+```
+
+**Individual coverage suites**
+
+```python
+from cfg_comparison import Grammar, generate_cdbc
+
+grammar = Grammar(bnf_text)
+tests = generate_cdbc(grammar, "sentence")
+```
+
+### Visualization
+
+The package generates paper-style figures analogous to the main plots in the comparison paper. Plotting consumes the full dictionary returned by `compare_grammars()`, so figures can be regenerated from stored results without rerunning the experiment. Matplotlib is required for visualization (`pip install matplotlib`).
+
+**CLI: generate all figures**
+
+```bash
+python run_comparison.py \
+  --ref-file golden.bnf \
+  --cand-file candidate.bnf \
+  --output result.json \
+  --plots \
+  --pretty
+```
+
+Because `--output result.json` is present, the figures are written automatically to `result_plots/`. Without `--output`, the default directory is `comparison_plots/`.
+
+**CLI: choose the output directory and format**
+
+```bash
+python run_comparison.py \
+  --ref-file golden.bnf \
+  --cand-file candidate.bnf \
+  --output result.json \
+  --plots-dir figures \
+  --plot-format png \
+  --ref-label "Golden BNF" \
+  --cand-label "Generated BNF" \
+  --pretty
+```
+
+The command writes:
+
+```text
+figures/
+├── test_set_sizes.png
+├── acceptance_matrix.png
+├── nonterminal_acceptance_heatmap.png
+├── parse_tree_metrics.png
+├── counterexample_counts.png
+├── PLOT_GUIDE.md
+└── plot_manifest.json
+```
+
+**CLI: generate only selected figures**
+
+```bash
+python run_comparison.py \
+  --ref-file golden.bnf \
+  --cand-file candidate.bnf \
+  --plots-dir figures \
+  --plot acceptance \
+  --plot nonterminals \
+  --plot parse-trees
+```
+
+Available plot names: `test-set-sizes`, `acceptance`, `nonterminals`, `parse-trees`, `counterexamples`. `--plot all` is equivalent to `--plots`.
+
+**CLI: regenerate figures from a saved result**
+
+```bash
+python run_comparison.py \
+  --result-file result.json \
+  --plots-dir regenerated_figures \
+  --plot-format pdf
+```
+
+Use `--plot-format pdf` or `--plot-format svg` for vector figures in a research paper. Use PNG for convenient GitHub previews. `--plot-dpi` controls raster resolution (default: 200). `--no-plot-guide` disables the Markdown guide, and `--no-heatmap-annotations` removes numeric labels from dense heatmaps.
+
+**Python API: generate figures**
+
+```python
+from cfg_comparison import compare_grammars
+from visualization import generate_comparison_plots
+
+result = compare_grammars(golden_bnf, candidate_bnf)
+paths = generate_comparison_plots(
+    result,
+    "figures",
+    reference_label="Golden BNF",
+    candidate_label="Generated BNF",
+    file_format="pdf",
+)
+```
+
+**Python API: generate individual figures**
+
+```python
+from visualization import (
+    plot_test_set_sizes,
+    plot_acceptance_matrix,
+    plot_nonterminal_acceptance_heatmap,
+    plot_parse_tree_metrics,
+    plot_counterexample_counts,
+)
+
+plot_test_set_sizes(result, "figures/sizes.png")
+plot_acceptance_matrix(result, "figures/acceptance.png")
+plot_nonterminal_acceptance_heatmap(result, "figures/nonterminals.png")
+plot_parse_tree_metrics(result, "figures/trees.png")
+plot_counterexample_counts(result, "figures/counts.png")
+```
+
+### Running tests
+
+```bash
+python -m pytest test_cfg_comparison.py -q
+```
+
+---
+
 ## 1. Evaluation objectives
 
 Let:
@@ -58,7 +294,7 @@ test_based_correctness
 
 A candidate-generated string rejected by the reference is an **overgeneration counterexample**.
 
-These quantities are directional. The implementation intentionally does **not** combine them into a single “equivalence score.” A combined scalar obscures the distinction between undergeneration and overgeneration and can be misinterpreted as proof-level equivalence.
+These quantities are directional. The implementation intentionally does **not** combine them into a single "equivalence score." A combined scalar obscures the distinction between undergeneration and overgeneration and can be misinterpreted as proof-level equivalence.
 
 ## 2. Primary coverage criterion
 
@@ -172,7 +408,7 @@ Epsilon terminals have cost zero; nonempty terminals have cost one.
 
 ### Routing through a target
 
-Coverage generation forces a route from the chosen root to a target nonterminal. The target production or target child expansion is inserted at that point, while unrelated symbols use shortest completions. This follows the paper’s “tree with a hole” principle.
+Coverage generation forces a route from the chosen root to a target nonterminal. The target production or target child expansion is inserted at that point, while unrelated symbols use shortest completions. This follows the paper's "tree with a hole" principle.
 
 The route heuristic is deterministic and favors lower estimated terminal cost. It is designed to create small diagnostic witnesses, although it is not a formal global shortest-path proof for every recursive grammar.
 
@@ -328,109 +564,7 @@ The matching serves two purposes:
 
 The mapping is heuristic. Unlabeled tree metrics should be reported alongside mapped-labeled metrics to separate structural disagreement from matching error.
 
-## 9. Public API
-
-### Full comparison
-
-```python
-from cfg_comparison import compare_grammars
-
-result = compare_grammars(
-    reference_bnf,
-    candidate_bnf,
-    start="sentence",
-    max_trees_per_sentence=32,
-)
-```
-
-Top-level output:
-
-```text
-comparison
-parse_tree_comparison
-nonterminal_matching
-metrics
-summary
-assumptions
-```
-
-### Asymmetric reference evaluation
-
-```python
-from cfg_comparison import asymmetric_compare
-
-result = asymmetric_compare(reference_bnf, candidate_bnf)
-
-completeness = result["completeness"]["primary_rate"]
-correctness = result["correctness"]["primary_rate"]
-```
-
-### Symmetric language comparison
-
-```python
-from cfg_comparison import symmetric_compare
-
-result = symmetric_compare(grammar_a, grammar_b)
-```
-
-The result has `a_to_b` and `b_to_a` sections and no combined scalar.
-
-### Parse-tree comparison only
-
-```python
-from cfg_comparison import compare_parse_trees
-
-result = compare_parse_trees(
-    reference_bnf,
-    candidate_bnf,
-    max_trees_per_sentence=32,
-)
-```
-
-### Individual coverage suites
-
-```python
-from cfg_comparison import Grammar, generate_cdbc
-
-grammar = Grammar(bnf_text)
-tests = generate_cdbc(grammar, "sentence")
-```
-
-## 10. Command-line interface
-
-Inline grammars:
-
-```bash
-python run_comparison.py \
-  --ref '<sentence> ::= "a" | "b"' \
-  --cand '<sentence> ::= "a"' \
-  --mode full \
-  --pretty
-```
-
-Grammar files:
-
-```bash
-python run_comparison.py \
-  --ref-file gold.bnf \
-  --cand-file candidate.bnf \
-  --mode full \
-  --max-parse-trees 32 \
-  --output comparison.json \
-  --pretty
-```
-
-Modes:
-
-- `full`: language, nonterminal, and parse-tree comparison
-- `asymmetric`: completeness and correctness relative to the reference
-- `symmetric`: both language directions
-- `match`: nonterminal acceptance matrix and matches
-- `trees`: parse-tree comparison only
-
-CLI failures return a structured JSON error on stderr and exit status 2.
-
-## 11. Output interpretation
+## 9. Output interpretation
 
 Key full-report fields:
 
@@ -454,9 +588,9 @@ Recommended paper terminology:
 - **evidence of nonequivalence**
 - **no generated counterexample found**
 
-Avoid writing “the grammars are equivalent” unless the language is finite and has been exhaustively enumerated.
+Avoid writing "the grammars are equivalent" unless the language is finite and has been exhaustively enumerated.
 
-## 12. Rejected-example retention
+## 10. Rejected-example retention
 
 All unique CDBC rejections are retained. There is no fixed display limit such as 50 examples. Counterexamples are sorted by:
 
@@ -466,7 +600,7 @@ All unique CDBC rejections are retained. There is no fixed display limit such as
 
 Large experiments may therefore produce large JSON files. For publication workflows, retain the complete machine-readable report and present a selected set of shortest examples in tables or appendices.
 
-## 13. Reproducibility and determinism
+## 11. Reproducibility and determinism
 
 Generation, matching, parsing, ambiguity selection, and sorting are deterministic for fixed:
 
@@ -478,180 +612,7 @@ Generation, matching, parsing, ambiguity selection, and sorting are deterministi
 
 No random generation is used in the primary reported metrics.
 
-## 14. Tests
-
-Run:
-
-```bash
-python -m pytest test_cfg_comparison.py -q
-```
-
-The test suite covers:
-
-- strict BNF validation
-- missing and unproductive start symbols
-- no-left-recursion validation
-- epsilon productions
-- right recursion
-- minimum completion costs
-- TC, NC, PC, BC, and CDBC generation
-- CDBC-only primary scoring
-- absence of a combined scalar
-- retention of more than 50 counterexamples
-- nonterminal matching
-- parse-tree spans and production indices
-- renamed but structurally equivalent grammars
-- identical surface languages with different analyses
-- reference witnesses rejected by the candidate
-- a realistic simplified Chickasaw grammar
-
-## 15. File layout
-
-- `verifier.py`: normalization, strict BNF parser, recognizer, parse trees, legacy example verifier
-- `cfg_comparison.py`: coverage generation, directional comparison, nonterminal matching, parse-tree metrics
-- `run_comparison.py`: JSON command-line interface
-- `test_cfg_comparison.py`: automated tests
-- `README.md`: design, assumptions, metrics, and reporting guidance
-
-## 16. Known limitations and future work
-
-### CDBC is systematic but not exhaustive
-
-CDBC tests local grammar branches and occurrence-sensitive expansions using short completions. It can miss a difference that appears only after deeper recursive unfolding. A bounded exhaustive or length-stratified supplementary suite would strengthen the empirical comparison, but its bounds and weighting should be reported separately rather than mixed silently into the CDBC score.
-
-### Pure BNF only
-
-The parser does not directly represent EBNF operators such as `?`, `*`, or `+`. Such constructs must be lowered into BNF. In the current representation, BC and PC coincide.
-
-### No left recursion
-
-Left-recursive grammars are rejected. This is an explicit dataset assumption rather than an unnoticed parser limitation.
-
-### Normalization may collapse meaningful contrasts
-
-Accent, punctuation, and spacing differences are currently ignored. A configurable normalization object would be preferable if orthography becomes part of the research question.
-
-### Ambiguity is bounded and scored optimistically
-
-The best-pair tree metric can overestimate agreement when a candidate generates many incompatible parses but includes one matching parse. Future work could report ambiguity counts, parse-forest overlap, worst-case agreement, or an ambiguity penalty.
-
-### Nonterminal mapping is heuristic
-
-Mapped-labeled scores depend partly on acceptance-based matching. Report unlabeled structure metrics as an independent check.
-
-### Derivation provenance for coverage targets
-
-The current public coverage functions return surface witnesses. A future research extension should retain an explicit derivation trace and target identifier for every BC/UC witness. This would support rule-level error attribution and formal verification that each requested coverage target was actually exercised.
-
-### Parse-tree comparison is constituent-based
-
-Constituent brackets capture hierarchy and segmentation but do not directly compare production identities, grammatical feature structures, dependency relations, or semantic interpretations. These may be added as separate analysis layers.
-
-## 17. Recommended experimental protocol
-
-For each puzzle and candidate BNF:
-
-1. Validate both grammars with the same start symbol and normalization policy.
-2. Generate reference and candidate CDBC suites.
-3. Record source self-rejections; investigate any nonzero count.
-4. Report CDBC test-based completeness and correctness separately.
-5. Publish all unique shortest undergeneration and overgeneration witnesses in machine-readable form.
-6. Report reference CDBC analysis coverage.
-7. Report unlabeled and mapped-labeled parse-tree metrics.
-8. Report `max_trees_per_sentence` and parse-cap indicators.
-9. Report grammar size metrics and nonterminal matching summaries.
-10. State explicitly that no found counterexample is not a proof of equivalence.
-
-This separation keeps language coverage, structural analysis, and nonterminal correspondence conceptually distinct and suitable for a research-paper evaluation section.
-
-## 14. Paper-style visualizations
-
-The JSON output is intended for machine-readable experiment logging. For human inspection and publication, the package also generates figures analogous to the main plots in the comparison paper.
-
-The plotting implementation is in `visualization.py`. It consumes the full dictionary returned by `compare_grammars()`, so plotting is separated from grammar generation and parsing. This allows figures to be regenerated from stored results without rerunning the experiment.
-
-### Command-line usage
-
-The shortest command that compares the grammars and generates every figure is:
-
-```bash
-python run_comparison.py \
-  --ref-file golden.bnf \
-  --cand-file candidate.bnf \
-  --output result.json \
-  --plots \
-  --pretty
-```
-
-Because `--output result.json` is present, the figures are written automatically to `result_plots/`. Without `--output`, the default directory is `comparison_plots/`.
-
-To choose the directory explicitly:
-
-```bash
-python run_comparison.py \
-  --ref-file golden.bnf \
-  --cand-file candidate.bnf \
-  --output result.json \
-  --plots-dir figures \
-  --plot-format png \
-  --ref-label "Golden BNF" \
-  --cand-label "Generated BNF" \
-  --pretty
-```
-
-The command writes:
-
-```text
-figures/
-├── test_set_sizes.png
-├── acceptance_matrix.png
-├── nonterminal_acceptance_heatmap.png
-├── parse_tree_metrics.png
-├── counterexample_counts.png
-├── PLOT_GUIDE.md
-└── plot_manifest.json
-```
-
-Generate only selected figures by repeating `--plot`:
-
-```bash
-python run_comparison.py \
-  --ref-file golden.bnf \
-  --cand-file candidate.bnf \
-  --plots-dir figures \
-  --plot acceptance \
-  --plot nonterminals \
-  --plot parse-trees
-```
-
-Available names are `test-set-sizes`, `acceptance`, `nonterminals`, `parse-trees`, and `counterexamples`. `--plot all` is equivalent to `--plots`.
-
-Figures can also be regenerated from a previously saved full result without rerunning grammar generation or parsing:
-
-```bash
-python run_comparison.py \
-  --result-file result.json \
-  --plots-dir regenerated_figures \
-  --plot-format pdf
-```
-
-Use `--plot-format pdf` or `--plot-format svg` for vector figures in a research paper. Use PNG for convenient GitHub previews. `--plot-dpi` controls raster resolution and defaults to 200. `--no-plot-guide` disables the Markdown guide, and `--no-heatmap-annotations` removes numeric labels from dense heatmaps.
-
-### Python usage
-
-```python
-from cfg_comparison import compare_grammars
-from visualization import generate_comparison_plots
-
-result = compare_grammars(golden_bnf, candidate_bnf)
-paths = generate_comparison_plots(
-    result,
-    "figures",
-    reference_label="Golden BNF",
-    candidate_label="Generated BNF",
-    file_format="pdf",
-)
-```
+## 12. Visualization figures
 
 ### Figure 1: systematic test-set sizes
 
@@ -730,3 +691,86 @@ Self-rejections indicate an implementation, normalization, or unsupported-gramma
 - `PLOT_GUIDE.md` is generated next to the images and embeds them with plain GitHub-compatible Markdown.
 
 These figures summarize generated evidence. They do not convert the test-based method into a proof of CFG equivalence.
+
+## 13. Tests
+
+The test suite covers:
+
+- strict BNF validation
+- missing and unproductive start symbols
+- no-left-recursion validation
+- epsilon productions
+- right recursion
+- minimum completion costs
+- TC, NC, PC, BC, and CDBC generation
+- CDBC-only primary scoring
+- absence of a combined scalar
+- retention of more than 50 counterexamples
+- nonterminal matching
+- parse-tree spans and production indices
+- renamed but structurally equivalent grammars
+- identical surface languages with different analyses
+- reference witnesses rejected by the candidate
+- a realistic simplified Chickasaw grammar
+- individual and batch visualization functions
+- CLI plot generation and regeneration from saved JSON
+
+## 14. File layout
+
+- `verifier.py`: normalization, strict BNF parser, recognizer, parse trees, legacy example verifier
+- `cfg_comparison.py`: coverage generation, directional comparison, nonterminal matching, parse-tree metrics
+- `visualization.py`: paper-style figures (test-set sizes, acceptance matrix, nonterminal heatmap, parse-tree metrics, counterexample counts)
+- `run_comparison.py`: JSON command-line interface with integrated plot generation
+- `test_cfg_comparison.py`: automated tests
+- `README.md`: design, assumptions, metrics, and reporting guidance
+
+## 15. Known limitations and future work
+
+### CDBC is systematic but not exhaustive
+
+CDBC tests local grammar branches and occurrence-sensitive expansions using short completions. It can miss a difference that appears only after deeper recursive unfolding. A bounded exhaustive or length-stratified supplementary suite would strengthen the empirical comparison, but its bounds and weighting should be reported separately rather than mixed silently into the CDBC score.
+
+### Pure BNF only
+
+The parser does not directly represent EBNF operators such as `?`, `*`, or `+`. Such constructs must be lowered into BNF. In the current representation, BC and PC coincide.
+
+### No left recursion
+
+Left-recursive grammars are rejected. This is an explicit dataset assumption rather than an unnoticed parser limitation.
+
+### Normalization may collapse meaningful contrasts
+
+Accent, punctuation, and spacing differences are currently ignored. A configurable normalization object would be preferable if orthography becomes part of the research question.
+
+### Ambiguity is bounded and scored optimistically
+
+The best-pair tree metric can overestimate agreement when a candidate generates many incompatible parses but includes one matching parse. Future work could report ambiguity counts, parse-forest overlap, worst-case agreement, or an ambiguity penalty.
+
+### Nonterminal mapping is heuristic
+
+Mapped-labeled scores depend partly on acceptance-based matching. Report unlabeled structure metrics as an independent check.
+
+### Derivation provenance for coverage targets
+
+The current public coverage functions return surface witnesses. A future research extension should retain an explicit derivation trace and target identifier for every BC/UC witness. This would support rule-level error attribution and formal verification that each requested coverage target was actually exercised.
+
+### Parse-tree comparison is constituent-based
+
+Constituent brackets capture hierarchy and segmentation but do not directly compare production identities, grammatical feature structures, dependency relations, or semantic interpretations. These may be added as separate analysis layers.
+
+## 16. Recommended experimental protocol
+
+For each puzzle and candidate BNF:
+
+1. Validate both grammars with the same start symbol and normalization policy.
+2. Generate reference and candidate CDBC suites.
+3. Record source self-rejections; investigate any nonzero count.
+4. Report CDBC test-based completeness and correctness separately.
+5. Publish all unique shortest undergeneration and overgeneration witnesses in machine-readable form.
+6. Report reference CDBC analysis coverage.
+7. Report unlabeled and mapped-labeled parse-tree metrics.
+8. Report `max_trees_per_sentence` and parse-cap indicators.
+9. Report grammar size metrics and nonterminal matching summaries.
+10. State explicitly that no found counterexample is not a proof of equivalence.
+
+This separation keeps language coverage, structural analysis, and nonterminal correspondence conceptually distinct and suitable for a research-paper evaluation section.
